@@ -61,12 +61,6 @@ def panel_layout(im):
     px = rgba.load()
     L = [[(0.3 * px[x, y][0] + 0.59 * px[x, y][1] + 0.11 * px[x, y][2]) if px[x, y][3] > 200 else -1
           for x in range(w)] for y in range(h)]
-    hist = {}
-    for row in L:
-        for v in row:
-            if v >= 0:
-                hist[int(v) // 8] = hist.get(int(v) // 8, 0) + 1
-    base = (max(hist, key=hist.get) * 8 + 4) if hist else 128
     insets = []
     inside = [[False] * w for _ in range(h)]
     for y in range(1, h - 2):
@@ -103,6 +97,14 @@ def panel_layout(im):
     for j in range(9):
         for i in range(9):
             rim |= empty[j:j + h, i:i + w]
+    # the panel's own colour: the commonest shade outside the boxes and the rim
+    hist = {}
+    for y in range(h):
+        for x in range(w):
+            v = L[y][x]
+            if v >= 0 and not inside[y][x] and not rim[y][x]:
+                hist[int(v) // 8] = hist.get(int(v) // 8, 0) + 1
+    base = (max(hist, key=hist.get) * 8 + 4) if hist else 128
     marks = [[L[y][x] >= 0 and not inside[y][x] and not rim[y][x] and abs(L[y][x] - base) > 25
               for x in range(w)] for y in range(h)]
     return insets, cover(marks)

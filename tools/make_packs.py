@@ -4994,6 +4994,475 @@ def entity_textures(tex, pack, st):
     return files, done
 
 
+# =========================================================== fifth pass: menus, inventories and the HUD
+# Menu backgrounds keep the game's shape and slot positions (read by the scan as rectangles
+# only); everything else is Ember's own drawing in each pack's colours.
+
+THEMES = {  # panel, rim dark, rim light, slot, accent, menu backdrop
+    "Ember Realism": dict(panel=(196, 186, 170), dark=(74, 60, 48), light=(236, 228, 214), slot=(126, 116, 104),
+                          accent=(240, 122, 42), back=(36, 30, 28), bevel=True),
+    "Ember Flat": dict(panel=(208, 208, 212), dark=(112, 112, 120), light=(232, 232, 236), slot=(160, 160, 166),
+                       accent=(70, 140, 230), back=(40, 40, 46), bevel=False),
+    "Ember PvP": dict(panel=(172, 166, 170), dark=(40, 36, 40), light=(214, 208, 212), slot=(112, 106, 110),
+                      accent=(224, 52, 52), back=(26, 22, 26), bevel=True),
+    "Ember Dark UI": dict(panel=(128, 126, 136), dark=(30, 30, 36), light=(160, 158, 170), slot=(74, 74, 84),
+                          accent=(255, 138, 61), back=(18, 18, 22), bevel=True),
+    "Ember Clear View": dict(panel=(222, 226, 232), dark=(60, 70, 90), light=(246, 248, 252), slot=(174, 180, 190),
+                             accent=(40, 160, 220), back=(30, 34, 42), bevel=False),
+}
+
+
+def edge_maps(m):
+    """Pixels of a shape that touch the outside on each side."""
+    H, W = m.shape
+    p = np.pad(m, 1)
+    up = m & ~p[:-2, 1:-1]
+    down = m & ~p[2:, 1:-1]
+    left = m & ~p[1:-1, :-2]
+    right = m & ~p[1:-1, 2:]
+    return up, down, left, right
+
+
+def shrink(m, k=1):
+    out = m.copy()
+    for _ in range(k):
+        p = np.pad(out, 1)
+        out = out & p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    return out
+
+
+def rgba_arr(rgb, a):
+    return np.dstack([np.clip(rgb, 0, 255), np.clip(a, 0, 255)]).astype(np.uint8)
+
+
+def themed_panel(m, th, fill=None, rim=None, sunken=False, rng=None, grain=0.03):
+    """Fill a shape as a raised (or sunken) panel: outline, inner light and shadow."""
+    H, W = m.shape
+    fill = C(fill or th["panel"])
+    rgb = np.zeros((H, W, 3)) + fill
+    if rng is not None and grain:
+        rgb *= 1 + nz2(W, H, rng, base=max(2, max(W, H) // 4), octaves=2)[..., None] * grain
+    up, down, left, right = edge_maps(m)
+    outline = up | down | left | right
+    inner = shrink(m)
+    iu, idn, il, ir = edge_maps(inner)
+    hi, lo = C(th["light"]), C(th["dark"]) * 0.6 + fill * 0.4
+    if sunken:
+        hi, lo = lo, hi
+    if th.get("bevel", True):
+        rgb[iu | il] = hi
+        rgb[idn | ir] = lo
+    rgb[outline] = C(rim or th["dark"])
+    return rgb
+
+
+def slot_box(rgb, x, y, w, h, th, fill=None):
+    fill = C(fill or th["slot"])
+    rgb[y:y + h, x:x + w] = fill
+    dk = C(th["dark"]) * 0.7 + fill * 0.3
+    lt = C(th["light"])
+    rgb[y, x:x + w - 1] = dk
+    rgb[y:y + h - 1, x] = dk
+    rgb[y + h - 1, x + 1:x + w] = lt if th.get("bevel", True) else dk
+    rgb[y + 1:y + h, x + w - 1] = lt if th.get("bevel", True) else dk
+
+
+def container_img(info, th, rng):
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    rgb = themed_panel(m, th, rng=rng)
+    marks = info.get("marks", [])
+    if sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in marks) > 0.3 * m.sum():
+        marks = []  # the scan mistook the panel itself for marks
+    for x0, y0, x1, y1 in marks:
+        rgb[y0:y1, x0:x1] = C(th["slot"]) * 0.85 + C(th["dark"]) * 0.15
+    for x, y, w, h in info.get("insets", []):
+        if x + w <= W and y + h <= H:
+            slot_box(rgb, x, y, w, h, th)
+    return rgb_img(rgb, np.where(m, 255.0, 0.0))
+
+
+def rgb_img(rgb, a):
+    return Image.fromarray(rgba_arr(rgb, a), "RGBA")
+
+
+# ---- little drawings
+
+HEART = ["011000110", "111101111", "111111111", "111111111", "011111110", "001111100", "000111000",
+         "000010000", "000000000"]
+DRUM = ["000000111", "000001111", "000011111", "000111110", "001111100", "011111000", "110110000",
+        "111000000", "010000000"]
+CHEST = ["110000011", "111111111", "111111111", "011111110", "011111110", "011111110", "011111110",
+         "011111110", "000000000"]
+BUBBLE = ["001111100", "011000110", "110000011", "110000011", "110000111", "110001111", "011011110",
+          "001111100", "000000000"]
+
+
+def bits(rows, W=9, H=9):
+    m = np.zeros((H, W), bool)
+    for y, r in enumerate(rows[:H]):
+        for x, ch in enumerate(r[:W]):
+            m[y, x] = ch == "1"
+    return m
+
+
+def icon9(shape, col, outline=(30, 26, 30), half=False, empty=False, shine=True, crest=None):
+    m = bits(shape)
+    rgb = np.zeros((9, 9, 3)) + C(col)
+    a = np.where(m, 255.0, 0.0)
+    up, down, left, right = edge_maps(m)
+    rim = up | down | left | right
+    inner = m & ~rim
+    if empty:
+        a[inner] = 0
+    if half:
+        cols = np.arange(9)[None, :] >= 5
+        a[inner & cols] = 0 if empty else 0
+    rgb[rim] = C(outline)
+    if shine and not empty:
+        ys, xs = np.nonzero(inner)
+        if len(ys):
+            y0, x0 = ys.min(), xs.min()
+            rgb[y0, x0 + 1:x0 + 2] = lighten(col, 0.6)
+            rgb[y0 + 1, x0] = lighten(col, 0.4)
+            low = inner & (np.arange(9)[:, None] >= ys.max())
+            rgb[low] = darken(col, 0.25)
+    if crest is not None:
+        rgb[1:3, 4] = crest
+    if half:
+        a[rim & (np.arange(9)[None, :] >= 5)] = 0
+        a[:, 4] = np.where(m[:, 4], 255.0, a[:, 4])
+        rgb[m[:, 4], 4] = C(outline)
+    return rgb_img(rgb, a)
+
+
+HEART_C = {"": (220, 40, 46), "poisoned": (130, 170, 40), "withered": (52, 46, 50), "frozen": (130, 200, 240),
+           "absorbing": (240, 200, 60), "vehicle": (230, 120, 60)}
+
+
+def heart_sprite(name):
+    parts = name.split("_")
+    kind = parts[0] if parts[0] in HEART_C else ""
+    if name.startswith("container") or name == "vehicle_container":
+        img = icon9(HEART, (40, 36, 40), empty=True, outline=(40, 34, 38))
+        if "blinking" in name:
+            img = icon9(HEART, (240, 240, 240), empty=True, outline=(240, 240, 240))
+        return img
+    col = HEART_C[kind]
+    if "blinking" in name:
+        col = lighten(col, 0.45)
+    return icon9(HEART, col, half="half" in parts, crest=(240, 240, 240) if "hardcore" in parts else None)
+
+
+def bar_sprite(W, H, col, th, progress=True, notches=0):
+    rgb = np.zeros((H, W, 3)) + (C(col) if progress else C(th["back"]) * 0.8 + C(col) * 0.2)
+    a = np.full((H, W), 255.0)
+    if progress:
+        rgb[0] = lighten(col, 0.35)
+        rgb[-1] = darken(col, 0.3)
+    else:
+        rgb[0, :] = rgb[-1, :] = C(th["back"]) * 0.6
+        rgb[:, 0] = rgb[:, -1] = C(th["back"]) * 0.6
+    if notches:
+        for i in range(1, notches):
+            x = int(round(i * (W - 1) / notches))
+            rgb[1:-1, x] = C(th["back"]) * 0.5 if not progress else darken(col, 0.4)
+    return rgb_img(rgb, a)
+
+
+def ping_sprite(level, W, H, col=(90, 220, 90), off=(60, 60, 64), dot=None):
+    rgb = np.zeros((H, W, 3))
+    a = np.zeros((H, W))
+    for i in range(5):
+        h = 2 + i * (H - 2) // 4
+        x = i * 2
+        on = level > i if level >= 0 else False
+        rgb[H - h:H, x:x + 1] = col if on else off
+        a[H - h:H, x:x + 1] = 255
+    if level < 0:
+        rgb[0:H, W - 2:W - 1] = (220, 60, 50)
+    return rgb_img(rgb, a)
+
+
+def text_img(text, W, H, col, scale, shadow=(0, 0, 0)):
+    """Ember's own blocky letters."""
+    font = {
+        "E": ["11111", "10000", "11110", "10000", "10000", "11111"], "M": ["10001", "11011", "10101", "10001", "10001", "10001"],
+        "B": ["11110", "10001", "11110", "10001", "10001", "11110"], "R": ["11110", "10001", "11110", "10100", "10010", "10001"],
+        "J": ["00111", "00010", "00010", "00010", "10010", "01100"], "A": ["01110", "10001", "10001", "11111", "10001", "10001"],
+        "V": ["10001", "10001", "10001", "01010", "01010", "00100"], "D": ["11110", "10001", "10001", "10001", "10001", "11110"],
+        "I": ["111", "010", "010", "010", "010", "111"], "T": ["11111", "00100", "00100", "00100", "00100", "00100"],
+        "O": ["01110", "10001", "10001", "10001", "10001", "01110"], "N": ["10001", "11001", "10101", "10011", "10001", "10001"],
+        "L": ["10000", "10000", "10000", "10000", "10000", "11111"], "S": ["01111", "10000", "01110", "00001", "00001", "11110"],
+        "C": ["01111", "10000", "10000", "10000", "10000", "01111"], " ": ["000", "000", "000", "000", "000", "000"],
+    }
+    rows = 6
+    gl = [font.get(ch, font[" "]) for ch in text]
+    tw = sum(len(g[0]) + 1 for g in gl) - 1
+    scale = max(1, min(scale, W // (tw + 2), H // (rows + 2)))
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    x0 = (W - tw * scale) // 2
+    y0 = (H - rows * scale) // 2
+    for pass_, colr, off in ((0, shadow, max(1, scale // 5)), (1, col, 0)):
+        x = x0
+        for g in gl:
+            for j, r in enumerate(g):
+                for i, b in enumerate(r):
+                    if b == "1":
+                        if pass_ == 1 and isinstance(col, list):
+                            t = j / (rows - 1)
+                            colr = tuple(int(col[0][k] * (1 - t) + col[1][k] * t) for k in range(3))
+                        d.rectangle([x + i * scale + off, y0 + j * scale + off,
+                                     x + (i + 1) * scale - 1 + off, y0 + (j + 1) * scale - 1 + off],
+                                    fill=tuple(colr) + (255,))
+            x += (len(g[0]) + 1) * scale
+    return img
+
+
+# ---- the sprite sheet: one function per kind of sprite
+
+def gui_sprite(name, info, th, rng):
+    """name is the path under gui/sprites/ without .png. Returns an image or None."""
+    W, H = info["w"], info["h"]
+    m = ent_mask(info) if "rects" in info else np.ones((H, W), bool)
+    base = name.split("/")[-1]
+    group = name.split("/")[0]
+    hl = "highlighted" in base or "focused" in base
+    dis = "disabled" in base or "unobtained" in base or "unselected" in base
+    sel = "selected" in base and "unselected" not in base
+    acc = th["accent"]
+    if name.startswith("hud/heart/"):
+        return heart_sprite(base)
+    if name.startswith("hud/food"):
+        col = (150, 190, 60) if "hunger" in base else (190, 120, 60)
+        return icon9(DRUM, col, half="half" in base, empty="empty" in base)
+    if name.startswith("hud/armor"):
+        return icon9(CHEST, (200, 204, 212), half="half" in base, empty="empty" in base)
+    if name.startswith("hud/air"):
+        img = icon9(BUBBLE, (120, 190, 240), empty="empty" in base)
+        if "bursting" in base:
+            img = icon9(BUBBLE, (200, 230, 250), empty=True, outline=(200, 230, 250))
+        return img
+    if name.startswith(("hud/experience_bar", "hud/jump_bar", "boss_bar/", "container/villager/experience_bar")):
+        col = (110, 220, 60)
+        for k, v in {"blue": (60, 140, 240), "green": (90, 220, 80), "pink": (240, 120, 200), "purple": (170, 80, 230),
+                     "red": (230, 50, 50), "white": (236, 236, 236), "yellow": (240, 210, 60)}.items():
+            if base.startswith(k):
+                col = v
+        if "jump" in name:
+            col = (240, 160, 60) if "cooldown" not in base else (150, 150, 150)
+        if base == "experience_bar_result":
+            col = (60, 200, 230)
+        notch = int(base.split("_")[1]) if base.startswith("notched_") else 0
+        return bar_sprite(W, H, col, th, progress="background" not in base, notches=notch)
+    if name == "hud/hotbar":
+        rgb = np.zeros((H, W, 3)) + C(th["back"])
+        a = np.full((H, W), 200.0)
+        for i in range(9):
+            slot_box(rgb, 1 + i * 20, 1, 20, 20, dict(th, slot=th["back"]))
+            a[1:21, 1 + i * 20:21 + i * 20] = 215
+        rgb[0, :] = rgb[-1, :] = C(th["dark"]) * 0.5
+        rgb[:, 0] = rgb[:, -1] = C(th["dark"]) * 0.5
+        a[0, :] = a[-1, :] = a[:, 0] = a[:, -1] = 255
+        return rgb_img(rgb, a)
+    if name == "hud/hotbar_selection":
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W - 1, H - 1], outline=acc + (255,), width=2)
+        d.rectangle([2, 2, W - 3, H - 3], outline=tuple(int(v) for v in lighten(acc, 0.5)) + (120,), width=1)
+        return img
+    if name.startswith("hud/hotbar_offhand"):
+        rgb = np.zeros((H, W, 3)) + C(th["back"])
+        a = np.where(m, 210.0, 0.0)
+        up, down, left, right = edge_maps(m)
+        rgb[up | down | left | right] = C(th["dark"]) * 0.5
+        return rgb_img(rgb, a)
+    if name == "hud/crosshair":
+        return crosshair()
+    if "attack_indicator" in name:
+        col = (240, 240, 240) if "progress" in base or "full" in base else (90, 90, 96)
+        rgb = np.zeros((H, W, 3)) + col
+        return rgb_img(rgb, np.where(m, 230.0, 0.0))
+    if name.startswith("hud/locator_bar"):
+        rgb = np.zeros((H, W, 3)) + (240, 240, 240)
+        return rgb_img(rgb, np.where(m, 255.0, 0.0))
+    if base.startswith("effect_background"):
+        rgb = themed_panel(m, th, fill=th["back"] if "hud" in name else th["panel"],
+                           rim=acc if "ambient" in base else None, rng=rng)
+        return rgb_img(rgb, np.where(m, 230.0 if "hud" in name else 255.0, 0.0))
+    if group == "icon" and base.startswith("ping") or group == "server_list" and ("ping" in base or base == "unreachable"):
+        if base == "unreachable" or base == "ping_unknown":
+            return ping_sprite(-1, W, H)
+        n = int(base.split("_")[-1])
+        if "pinging" in base:
+            return ping_sprite(n, W, H, col=(120, 170, 240))
+        return ping_sprite(n, W, H, col=(90, 220, 90) if n >= 4 else (230, 200, 60) if n >= 2 else (230, 80, 60))
+    # recognisable colours for small icons by what they mean
+    meaning = None
+    for keys, col in (
+            (("accept", "confirm", "checkmark", "join", "open", "select", "craftable", "powered_redstone"), (80, 200, 90)),
+            (("reject", "cancel", "cross", "error", "close", "remove", "unselect", "expired", "closed",
+              "incompatible", "out_of_stock", "report", "uncraftable", "strikethrough", "unpowered"), (220, 70, 60)),
+            (("warning", "expires_soon", "draft", "bug", "notification"), (240, 190, 50)),
+            (("info", "link", "news", "invite", "language", "accessibility", "search", "music", "trial", "profile",
+              "friends", "presence", "sort", "move", "scroll", "teleport", "feedback", "other_players"), (90, 160, 230)),
+            (("locked", "unlocked"), (200, 200, 206))):
+        if any(k in base for k in keys):
+            meaning = col
+            break
+    # stretchy pieces: buttons, tabs, fields, frames, toasts, tooltips, boxes
+    stretchy = info.get("gui", {}).get("scaling", {}).get("type") in ("nine_slice", "stretch", "tile") or \
+        any(k in base for k in ("button", "tab", "field", "frame", "box", "background", "slider", "scroller",
+                                "toast", "slot", "checkbox", "enchantment_slot", "overlay", "filter", "recipe",
+                                "pattern", "preedit", "popup", "selection"))
+    if group == "tooltip":
+        if base == "background":
+            rgb = np.zeros((H, W, 3)) + C(th["back"])
+            return rgb_img(rgb, np.where(m, 236.0, 0.0))
+        rgb = np.zeros((H, W, 3)) + C(acc)
+        return rgb_img(rgb, np.where(m, 200.0, 0.0))
+    if any(k in base for k in ("scroller", "slider", "button")) and min(W, H) >= 4 and meaning is None or \
+            "scroller" in base and min(W, H) >= 4:
+        stretchy, W12 = True, True
+    else:
+        W12 = W >= 12 and H >= 12
+    if stretchy and W12 or name.startswith(("widget/", "advancements/")) and W >= 12 and H >= 12:
+        fill = th["panel"]
+        if "slot" in base or "text_field" in base or "scroller_background" in base or "background" in base and \
+                group in ("friends", "social_interactions", "popup"):
+            fill = th["slot"] if "text_field" not in base else darken(th["back"], 0.1)
+        if group in ("toast", "friends") and "background" in base or group == "toast":
+            fill = th["back"]
+        if sel:
+            fill = lighten(fill, 0.12)
+        if dis:
+            fill = mix(fill, th["back"], 0.35)
+        if "obtained" in base and "unobtained" not in base:
+            fill = mix(fill, acc, 0.35)
+        sunken = "slot" in base or "text_field" in base or "scroller_background" in base
+        rgb = themed_panel(m, th, fill=fill, rim=acc if hl else None, sunken=sunken, rng=rng, grain=0.02)
+        if "scroller" in base and "background" not in base:
+            rgb = themed_panel(m, th, fill=lighten(th["panel"], 0.15) if not dis else th["slot"], rim=acc if hl else None)
+        if "checkbox" in base and "selected" in base:
+            rgb[H // 2 - 1:H // 2 + 2, 4:W - 4] = acc
+            rgb[4:H - 4, W // 2 - 1:W // 2 + 2] = acc if False else rgb[4:H - 4, W // 2 - 1:W // 2 + 2]
+            d = np.zeros((H, W), bool)
+            for i in range(4, W - 4):
+                j = int(H * 0.55 + (i - W * 0.4) * (0.8 if i > W * 0.4 else -0.8))
+                if 2 <= j < H - 2:
+                    d[j - 1:j + 1, i] = True
+            rgb[d] = acc
+        a = np.where(m, 255.0, 0.0)
+        if group == "toast" or "background" in base and group in ("friends", "popup", "social_interactions"):
+            a = np.where(m, 240.0, 0.0)
+        return rgb_img(rgb, a)
+    # a plain square that means yes or no gets Ember's own tick or cross
+    if meaning in ((80, 200, 90), (220, 70, 60)) and m.mean() > 0.9 and min(W, H) >= 7:
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        c = tuple(int(v) for v in meaning) + (255,)
+        lw = max(2, min(W, H) // 6)
+        if meaning[0] > 200:
+            d.line([2, 2, W - 3, H - 3], fill=c, width=lw)
+            d.line([2, H - 3, W - 3, 2], fill=c, width=lw)
+        else:
+            d.line([2, H // 2, W // 3 + 1, H - 3, W - 3, 2], fill=c, width=lw)
+        return img
+    # everything else: the shape filled with Ember colours and a little light
+    col = meaning or (th["light"] if group in ("container", "statistics", "spectator", "player_list") else acc)
+    if name.startswith("container/slot/"):
+        col = darken(th["slot"], 0.25)
+    if group == "container" and ("progress" in base or "bubbles" in base or "fuel" in base):
+        col = (250, 160, 40) if "lit" in base else (240, 240, 240) if "burn" in base else (120, 200, 240) \
+            if "brew" in base or "bubbles" in base else acc
+    if dis:
+        col = mix(col, (128, 128, 128), 0.6)
+    if hl:
+        col = lighten(col, 0.25)
+    rgb = np.zeros((H, W, 3)) + C(col)
+    up, down, left, right = edge_maps(m)
+    if min(W, H) >= 8 and not name.startswith("container/slot/"):
+        rgb[up | left] = lighten(col, 0.3)
+        rgb[down | right] = darken(col, 0.35)
+    return rgb_img(rgb, np.where(m, 255.0, 0.0))
+
+
+def gui_other(rel, info, th, rng, pack):
+    """Files directly under gui/ (not sprites). rel is under gui/."""
+    W, H = info["w"], info["h"]
+    name = rel[:-4]
+    if name.startswith("container/") or name in ("recipe_book", "advancements/window", "book"):
+        if name == "book":
+            img = container_img(info, dict(th, panel=(236, 226, 200), slot=(210, 196, 166)), rng)
+            return img
+        return container_img(info, th, rng)
+    if name.startswith(("signs/", "hanging_signs/")):
+        w = WOODS.get(name.split("/")[1], WOODS["oak"])[0]
+        m = ent_mask(info)
+        rgb = p_planks(max(W, H), rng, w, 0.6)[:H, :W]
+        up, down, left, right = edge_maps(m)
+        rgb[up | down | left | right] *= 0.7
+        return rgb_img(rgb, np.where(m, 255.0, 0.0))
+    if name.startswith("advancements/backgrounds/"):
+        c = {"adventure": (120, 90, 60), "end": (220, 220, 170), "husbandry": (200, 170, 60),
+             "nether": (110, 40, 40), "stone": (120, 120, 124)}.get(name.split("/")[-1], (120, 120, 120))
+        return to_img(p_rough(16, rng, c, 0.8), None)
+    if name in ("menu_background", "menu_list_background", "inworld_menu_background", "inworld_menu_list_background"):
+        c = C(th["back"]) * (1.25 if "list" in name else 1.0)
+        rgb = shade(tuple(c), nz(16, rng, base=4) * 0.06)
+        a = 255.0
+        return to_img(rgb, np.full((16, 16), a))
+    if name.endswith("separator"):
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(img).line([0, 0, W - 1, 0], fill=th["accent"] + (200,))
+        if H > 1:
+            ImageDraw.Draw(img).line([0, 1, W - 1, 1], fill=(0, 0, 0, 120))
+        return img
+    if name.startswith("realms/") and W >= 128 or name == "presets/isles":
+        return painting_img(name.split("/")[-1], W, H, rng)
+    if name.startswith("realms/"):
+        m = ent_mask(info)
+        rgb = themed_panel(m, th, fill=th["slot"], rng=rng)
+        return rgb_img(rgb, np.where(m, 255.0, 0.0))
+    if name in ("title/minecraft", "title/minceraft"):
+        return text_img("EMBER", W, H, [(255, 214, 120), (226, 82, 24)], scale=W // 36, shadow=(40, 14, 6))
+    if name == "title/edition":
+        return text_img("JAVA EDITION", W, H, (236, 236, 236), scale=H // 8, shadow=(50, 50, 50))
+    if name == "title/realms":
+        return text_img("REALMS", W, H, (236, 236, 236), scale=W // 40, shadow=(50, 50, 50))
+    if name == "title/mojangstudios":
+        full = text_img("EMBER", W * 2, H // 2, (255, 255, 255), scale=64, shadow=(255, 255, 255))
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        img.paste(full.crop((0, 0, W, H // 2)), (0, 0))
+        img.paste(full.crop((W, 0, 2 * W, H // 2)), (0, H // 2))
+        return img
+    return None
+
+
+def gui_textures(tex, pack, st):
+    th = THEMES[pack]
+    files, done = {}, 0
+    for k in sorted(t for t in tex if t.startswith("gui/")):
+        info = tex[k]
+        if info.get("frames", 1) > 1 or info.get("clear", 0) >= 0.999 or k.startswith("gui/title/background/"):
+            continue
+        rng = np.random.default_rng(seed(pack, k))
+        if k.startswith("gui/sprites/"):
+            img = gui_sprite(k[12:-4], info, th, rng)
+        else:
+            img = gui_other(k[4:], info, th, rng, pack)
+        if img is None:
+            continue
+        if img.size != (info["w"], info["h"]) and not k.startswith("gui/title/"):
+            img = img.resize((info["w"], info["h"]), Image.NEAREST)
+        files["textures/" + k] = png(img)
+        if "gui" in info:
+            files["textures/" + k + ".mcmeta"] = json.dumps({"gui": info["gui"]}).encode()
+        done += 1
+    return files, done
+
+
 # =========================================================== pack styles
 
 STYLES = {
@@ -5295,6 +5764,8 @@ def build(index, out):
             files.setdefault(rel, data)
         efiles, done_ent = entity_textures(tex, pack, STYLES[pack])
         files.update(efiles)
+        gfiles, done_gui = gui_textures(tex, pack, STYLES[pack])
+        files.update(gfiles)
         files.update(extras(pack, np.random.default_rng(seed(pack, "extras"))))
         kind, desc = DESCRIPTIONS[pack]
         path = os.path.join(out, pack.replace(" ", "-") + ".zip")
@@ -5304,7 +5775,7 @@ def build(index, out):
             z.writestr("pack.png", png(icon(kind)))
             for rel, data in sorted(files.items()):
                 z.writestr("assets/minecraft/" + rel, data)
-        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts, "entities": done_ent,
+        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts, "entities": done_ent, "gui": done_gui,
                         "drawn": sum(1 for r in files if r.startswith("textures/") and r.endswith(".png")),
                         "files": len(files), "bytes": os.path.getsize(path)}
         print(pack, report[pack], flush=True)
@@ -5324,13 +5795,13 @@ def coverage_md(index, report, counts, nb, ni, total):
         "`tools/make_packs.py`; nothing is copied from Mojang or another pack. Anything a pack doesn't",
         "draw stays as the game's own texture.",
         "",
-        "| Pack | All textures drawn | Blocks | Items | Mobs and entities | Particles | Paintings | Effect icons | Zip size |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Pack | All textures drawn | Blocks | Items | Mobs and entities | Menus and HUD | Particles | Paintings | Effect icons | Zip size |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for pack, r in report.items():
         o = r["other"]
         lines.append(f"| {pack} | {r['drawn']} of {total} | {r['blocks']} of {nb} | {r['items']} of {ni} | "
-                     f"{r.get('entities', 0)} of {counts.get('entity', 0)} | "
+                     f"{r.get('entities', 0)} of {counts.get('entity', 0)} | {r.get('gui', 0)} of {counts.get('gui', 0)} | "
                      f"{o.get('particle', 0)} of {counts.get('particle', 0)} | {o.get('painting', 0)} of {counts.get('painting', 0)} | "
                      f"{o.get('mob_effect', 0)} of {counts.get('mob_effect', 0)} | {r['bytes'] // 1024} KB |")
     lines += [
@@ -5344,8 +5815,11 @@ def coverage_md(index, report, counts, nb, ni, total):
         "the drawing finds the boxes of the model from that shape, so each box gets lit faces and a",
         "face where it has one. They are simpler than the block textures. The conduit's wind is left",
         "as the game's own.",
-        "Not drawn yet: armour trims, menus and inventories (Dark UI only restyles buttons, sliders,",
-        "text boxes, the hotbar and menu backgrounds) and fonts. Those keep the game's look.",
+        "Menus, inventories and the HUD are redrawn in each pack's colours: container backgrounds keep",
+        "the game's outline and slot positions (read by the scan as rectangles only), and buttons, tabs,",
+        "hearts, bars, icons, signs and the title are Ember's own drawing. The title says EMBER, not the",
+        "game's name. Animated menu sprites and the title panorama keep the game's look.",
+        "Not drawn yet: armour trims and fonts. Those keep the game's look.",
         "",
         "| Folder | Textures in the game |",
         "|---|---|",
