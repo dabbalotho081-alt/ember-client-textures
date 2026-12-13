@@ -1,0 +1,22 @@
+name: Scan texture list
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: List the textures in 26.4
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet pillow numpy
+          "$RUNNER_TEMP/v/bin/python" -I tools/scan_jar.py 26.4 index.json
+          python3 -I -c "import json;d=json.load(open('index.json'));print(d['pack_format_hint'])"
+          python3 -I -c "
+          import json
+          t=json.load(open('index.json'))['textures']
+          for k,v in t.items():
+              if k.startswith(('block/','item/','environment/','misc/','gui/sprites/widget','gui/sprites/hud')):
+                  print('T',k,v['w'],v['h'],v['frames'],v['clear'])
+          "
