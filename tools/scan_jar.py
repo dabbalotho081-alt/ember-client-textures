@@ -1,7 +1,9 @@
 """Read the list of texture files in a Minecraft client jar.
 
-Only metadata is kept: each texture's path, size, frame count and how much of
-it is see-through. No pixels are copied; the packs are drawn from scratch.
+Only metadata is kept: each texture's path, size, frame count, how much of it
+is see-through, and which parts of it the game's block models use (from the
+model files, not the pictures). No pixels are copied; the packs are drawn from
+scratch.
 Usage: python3 -I tools/scan_jar.py <version> <out.json>
 """
 import hashlib, io, json, sys, urllib.request, zipfile
@@ -43,6 +45,67 @@ with zipfile.ZipFile(io.BytesIO(jar)) as z:
             hist = a.histogram()
             clear = hist[0] / float(w * h)
         index[rel] = {"w": w, "h": h, "frames": frames, "clear": round(clear, 3)}
+
+# Which rectangles of each texture the block and item models use (0-16 units),
+# so a drawing can fill exactly the parts that show in game.
+def load_model(z, names, ref, cache):
+    ref = ref.split(":")[-1]
+    if ref in cache:
+        return cache[ref]
+    p = "assets/minecraft/models/" + ref + ".json"
+    m = json.loads(z.read(p)) if p in names else {}
+    tex, elems = {}, None
+    if "parent" in m and not m["parent"].startswith("builtin/"):
+        ptex, pel = load_model(z, names, m["parent"], cache)
+        tex.update(ptex); elems = pel
+    tex.update(m.get("textures", {}))
+    if "elements" in m:
+        elems = m["elements"]
+    cache[ref] = (tex, elems)
+    return cache[ref]
+
+def resolve(tex, v, depth=0):
+    while isinstance(v, str) and v.startswith("#") and depth < 10:
+        v = tex.get(v[1:]); depth += 1
+    return v.split(":")[-1] if isinstance(v, str) else None
+
+def face_uv(el, side):
+    (x0, y0, z0), (x1, y1, z1) = el["from"], el["to"]
+    if side in ("north", "south"):
+        return [x0, 16 - y1, x1, 16 - y0]
+    if side in ("east", "west"):
+        return [z0, 16 - y1, z1, 16 - y0]
+    return [x0, z0, x1, z1]
+
+uses = {}
+with zipfile.ZipFile(io.BytesIO(jar)) as z:
+    names = set(z.namelist()); cache = {}
+    for n in sorted(names):
+        if not (n.startswith("assets/minecraft/models/") and n.endswith(".json")):
+            continue
+        ref = n[len("assets/minecraft/models/"):-5]
+        try:
+            tex, elems = load_model(z, names, ref, cache)
+        except Exception:
+            continue
+        for el in elems or []:
+            for side, f in el.get("faces", {}).items():
+                t = resolve(tex, f.get("texture"))
+                if not t:
+                    continue
+                uv = f.get("uv") or face_uv(el, side)
+                r = [round(min(uv[0], uv[2]), 2), round(min(uv[1], uv[3]), 2),
+                     round(max(uv[0], uv[2]), 2), round(max(uv[1], uv[3]), 2)]
+                u = uses.setdefault(t + ".png", [])
+                if r not in u:
+                    u.append(r)
+        if ref.startswith("item/") and not elems:
+            l0 = resolve(tex, "#layer0")
+            if l0:
+                index.get(l0 + ".png", {}).setdefault("sprite", True)
+for rel, rects in uses.items():
+    if rel in index:
+        index[rel]["uv"] = rects
 
 json.dump({"version": VERSION, "pack_format_hint": version.get("pack_version"), "textures": index},
           open(OUT, "w"), indent=0)

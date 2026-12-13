@@ -33,4 +33,5 @@ jobs:
           else
             gh release create latest --title "Ember texture packs for $MC_VERSION" --notes-file out/COVERAGE.md
           fi
-          gh release upload latest out/*.zip out/COVERAGE.md --clobber
+          cp "$RUNNER_TEMP/index.json" out/index.json
+          gh release upload latest out/*.zip out/COVERAGE.md out/index.json --clobber
