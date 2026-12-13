@@ -3757,6 +3757,1243 @@ def misc_textures(tex, rng):
     return files, counts
 
 
+# =========================================================== fourth pass: mobs and other entities
+# Entity layouts live in the game's code, so the scan keeps only which rectangles of each
+# texture are filled. The drawings fill those places with Ember's own colours and details:
+# box faces are found from the shape, so each box gets lit faces, and a face where it has one.
+
+
+def ent_mask(info):
+    W, H = info["w"], info["h"]
+    m = np.zeros((H, W), bool)
+    for x0, y0, x1, y1 in info.get("rects", []):
+        m[y0:y1, x0:x1] = True
+    return m
+
+
+def nz2(W, H, rng, base=None, octaves=3):
+    R = max(W, H)
+    return nz(R, rng, base=base or max(2, R // 8), octaves=octaves)[:H, :W]
+
+
+def find_boxes(m):
+    """Box nets (u, v, w, h, d) as the game lays them out: a top row of 2w x d, under it a side
+    row of (2d + 2w) x h. Found from the filled shape alone."""
+    H, W = m.shape
+    pad = np.zeros((H + 1, W + 1), bool)
+    pad[1:, 1:] = m
+    integ = np.zeros((H + 1, W + 1), int)
+    integ[1:, 1:] = m.cumsum(0).cumsum(1)
+
+    def filled(x, y, w, h):
+        if w <= 0 or h <= 0 or x < 0 or y < 0 or x + w > W or y + h > H:
+            return -1
+        return integ[y + h, x + w] - integ[y, x + w] - integ[y + h, x] + integ[y, x]
+
+    def full(x, y, w, h, k=1.0):
+        f = filled(x, y, w, h)
+        return f >= 0 and f >= k * w * h
+
+    def empty(x, y, w, h):
+        x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + w), min(H, y + h)
+        if x1 <= x0 or y1 <= y0:
+            return True
+        return filled(x0, y0, x1 - x0, y1 - y0) == 0
+
+    boxes = []
+    taken = np.zeros_like(m)
+    ys, xs = np.nonzero(m & ~pad[1:, :-1])  # left is empty
+    for cy, cx in sorted(zip(ys, xs)):
+        if taken[cy, cx]:
+            continue
+        L = 0
+        while cx + L < W and m[cy, cx + L]:
+            L += 1
+        best = None
+        for w in range(max(1, L // 2), 0, -1):
+            if 2 * w != L and best:
+                break
+            for d in range(1, cx + 1):
+                u = cx - d
+                if not empty(u, cy, d, d):
+                    break
+                if not full(cx, cy, 2 * w, d, 0.75):
+                    break
+                sw = 2 * d + 2 * w
+                if not full(u, cy + d, sw, 1, 0.8):
+                    continue
+                if not (full(u, cy + d, d, 1, 0.6) and full(u + d + 2 * w, cy + d, d, 1, 0.6)):
+                    continue
+                h = 1
+                while cy + d + h < H and full(u, cy + d + h, sw, 1, 0.85) and h < 64:
+                    h += 1
+                if not all(full(x0, cy + d, fw, h, 0.6) for x0, fw in
+                           ((u, d), (u + d, w), (u + d + w, d), (u + 2 * d + w, w))):
+                    continue
+                score = 2 * (2 * w == L) + empty(cx + 2 * w, cy, d, d) + empty(u - 1, cy + d, 1, h) \
+                    + empty(u + sw, cy + d, 1, h) + (d > 1) * 0.5
+                if not best or score > best[0]:
+                    best = (score, (u, cy, w, h, d))
+        if best and best[0] >= 2.5:
+            u, v, w, h, d = best[1]
+            boxes.append(best[1])
+            taken[v:v + d, u + d:u + d + 2 * w] = True
+            taken[v + d:v + d + h, u:u + 2 * d + 2 * w] = True
+    return boxes
+
+
+TOP, BOTTOM, RIGHT, FRONT, LEFT, BACK = range(6)
+
+
+def face_maps(W, H, boxes):
+    face = np.full((H, W), -1)
+    fx = np.zeros((H, W))
+    fy = np.zeros((H, W))
+    bid = np.full((H, W), -1)
+    for i, (u, v, w, h, d) in enumerate(boxes):
+        parts = [(TOP, u + d, v, w, d), (BOTTOM, u + d + w, v, w, d), (RIGHT, u, v + d, d, h),
+                 (FRONT, u + d, v + d, w, h), (LEFT, u + d + w, v + d, d, h), (BACK, u + 2 * d + w, v + d, w, h)]
+        for f, x, y, fw, fh in parts:
+            sl = (slice(y, y + fh), slice(x, x + fw))
+            face[sl] = f
+            bid[sl] = i
+            yy, xx = np.mgrid[0:fh, 0:fw]
+            fx[sl] = (xx + 0.5) / fw
+            fy[sl] = (yy + 0.5) / fh
+    return face, fx, fy, bid
+
+
+FACE_LIGHT = {TOP: 1.12, BOTTOM: 0.78, RIGHT: 0.92, FRONT: 1.0, LEFT: 0.92, BACK: 0.86}
+
+
+def light_faces(rgb, face, fx, fy, A, edge=0.10):
+    out = rgb.copy()
+    for f, k in FACE_LIGHT.items():
+        sel = face == f
+        out[sel] *= k
+    side = (face >= RIGHT)
+    grad = 1.04 - 0.10 * fy
+    out[side] *= grad[side][:, None]
+    e = (face >= 0) & ((fx < 0.5 / 16) | (fy < 0.5 / 16))
+    H, W = face.shape
+    # one-pixel darker rim on every face, so the boxes read in game
+    rim = np.zeros((H, W), bool)
+    for dy, dx in ((0, 1), (1, 0), (0, -1), (-1, 0)):
+        sh = np.full((H, W), -2)
+        ys = slice(max(0, dy), H + min(0, dy))
+        yd = slice(max(0, -dy), H + min(0, -dy))
+        xs = slice(max(0, dx), W + min(0, dx))
+        xd = slice(max(0, -dx), W + min(0, -dx))
+        sh[yd, xd] = face[ys, xs]
+        rim |= (face >= 0) & (sh != face)
+    out[rim | e] *= 1 - edge
+    return out
+
+
+def head_box(boxes, prefer=None):
+    if prefer:
+        for b in boxes:
+            if (b[0], b[1]) == prefer:
+                return b
+    cands = [b for b in boxes if b[2] >= 2 and b[3] >= 2]
+    if not cands:
+        return None
+    return min(cands, key=lambda b: (b[1], b[0]))
+
+
+def front_rect(b):
+    u, v, w, h, d = b
+    return u + d, v + d, w, h
+
+
+def draw_eyes(rgb, alpha, b, style, col=(20, 20, 24), white=(236, 236, 230), row=0.42, gap=0.22, big=None):
+    if not b:
+        return
+    x, y, w, h = front_rect(b)
+    s = big or max(1, round(w / 8))
+    ey = y + max(0, min(h - s, round(h * row) - s // 2))
+    cx = x + w / 2
+    for side in (-1, 1):
+        ex = int(round(cx + side * w * gap - s / 2))
+        if style == "glow":
+            rgb[ey:ey + s, ex:ex + s] = col
+        elif style == "big":
+            rgb[ey:ey + s, ex:ex + s] = white
+            px = ex + (s - 1 if side < 0 else 0) if s > 1 else ex
+            rgb[ey:ey + s, px:px + 1] = col
+            if s > 1:
+                rgb[ey + s - 1:ey + s, px:px + 1] = col
+        else:
+            rgb[ey:ey + s, ex:ex + s] = col
+
+
+def draw_snout(rgb, b, c, nostril=(60, 30, 30), wide=0.5, row=0.62, tall=0.28):
+    if not b:
+        return
+    x, y, w, h = front_rect(b)
+    sw = max(2, round(w * wide))
+    sh = max(1, round(h * tall))
+    sx = x + (w - sw) // 2
+    sy = y + min(h - sh, round(h * row))
+    rgb[sy:sy + sh, sx:sx + sw] = c
+    if sw >= 3:
+        rgb[sy + sh // 2, sx] = nostril
+        rgb[sy + sh // 2, sx + sw - 1] = nostril
+
+
+def draw_mouth(rgb, b, c, row=0.78, wide=0.5):
+    if not b:
+        return
+    x, y, w, h = front_rect(b)
+    mw = max(1, round(w * wide))
+    my = y + min(h - 1, round(h * row))
+    rgb[my, x + (w - mw) // 2:x + (w - mw) // 2 + mw] = c
+
+
+def mat_fill(W, H, rng, mat, c, c2, A):
+    """Base material over the whole canvas."""
+    n = nz2(W, H, rng)
+    fine = nz2(W, H, rng, base=max(2, max(W, H) // 2), octaves=2)
+    c = C(c)
+    if mat == "fur":
+        s = n * 0.10 * A + fine * 0.10 * A
+    elif mat == "wool":
+        s = n * 0.06 * A + fine * 0.16 * A
+    elif mat in ("skin", "smooth", "slime", "glow"):
+        s = n * 0.06 * A + fine * 0.03 * A
+    elif mat == "scale":
+        R = max(W, H)
+        _, d1, d2 = voronoi(R, max(8, R * R // 24), rng)
+        s = (np.clip((d2 - d1)[:H, :W], 0, 1.5) - 0.6) * 0.12 * A + n * 0.05 * A
+    elif mat == "stone":
+        s = n * 0.12 * A + fine * 0.08 * A
+    elif mat == "metal":
+        s = n * 0.04 * A + fine * 0.03 * A
+    elif mat == "bone":
+        s = n * 0.05 * A + fine * 0.05 * A
+    elif mat == "feather":
+        yy = np.arange(H)[:, None] + np.zeros((1, W))
+        s = ((yy % 3) == 0) * -0.06 * A + fine * 0.06 * A + n * 0.05 * A
+    elif mat == "wood":
+        yy = np.arange(H)[:, None] + np.zeros((1, W))
+        s = streak(max(W, H), rng, vertical=False)[:H, :W] * 0.07 * A + ((yy % 4) == 3) * -0.18
+    elif mat == "cloth":
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        s = (((xx + yy) % 2) * 0.04 - 0.02) * A + n * 0.05 * A
+    else:
+        s = n * 0.06 * A
+    rgb = C(c)[None, None, :] * (1 + s[..., None])
+    if c2 is not None and mat in ("fur", "wool", "feather"):
+        rgb = rgb * 1.0
+    return rgb
+
+
+def blob_mask(W, H, rng, count, radius):
+    R = max(W, H)
+    return blobs(R, rng, count, radius)[:H, :W]
+
+
+# ---- what each mob is made of (Ember's own colour picks)
+
+MOBS = {
+    # key: (material, main colour, second colour, eye style, extras)
+    "allay": ("glow", (120, 200, 250), (200, 240, 255), "big", ()),
+    "armadillo": ("scale", (170, 110, 100), (120, 70, 66), "dot", ("bands",)),
+    "axolotl_blue": ("skin", (90, 110, 200), (60, 80, 170), "dot", ()),
+    "axolotl_cyan": ("skin", (170, 220, 230), (230, 160, 200), "dot", ()),
+    "axolotl_gold": ("skin", (232, 196, 70), (240, 140, 60), "dot", ()),
+    "axolotl_lucy": ("skin", (246, 190, 210), (220, 90, 150), "dot", ()),
+    "axolotl_wild": ("skin", (120, 92, 70), (200, 170, 110), "dot", ("spots",)),
+    "bat": ("fur", (70, 54, 44), (40, 30, 28), "dot", ()),
+    "polarbear": ("fur", (238, 238, 230), (210, 210, 200), "dot", ("snout",)),
+    "bee": ("fur", (240, 196, 50), (40, 32, 26), "big", ("stripes",)),
+    "blaze": ("glow", (250, 200, 60), (220, 110, 20), "glow", ()),
+    "breeze": ("glow", (190, 200, 240), (140, 140, 210), "glow", ()),
+    "camel": ("fur", (210, 170, 110), (180, 140, 90), "dot", ()),
+    "camel_husk": ("fur", (190, 170, 130), (130, 116, 90), "dot", ("spots",)),
+    "cat_all_black": ("fur", (36, 34, 40), (60, 58, 66), "glow", ()),
+    "cat_black": ("fur", (40, 38, 44), (236, 236, 236), "glow", ("belly",)),
+    "cat_british_shorthair": ("fur", (150, 156, 166), (124, 130, 140), "glow", ()),
+    "cat_calico": ("fur", (240, 236, 228), (210, 130, 60), "glow", ("patches",)),
+    "cat_jellie": ("fur", (226, 226, 222), (90, 90, 96), "glow", ("patches",)),
+    "cat_persian": ("fur", (236, 210, 160), (220, 190, 140), "glow", ()),
+    "cat_ragdoll": ("fur", (240, 234, 220), (130, 110, 96), "glow", ("points",)),
+    "cat_red": ("fur", (224, 140, 60), (240, 190, 120), "glow", ("stripes",)),
+    "cat_siamese": ("fur", (236, 222, 196), (90, 70, 60), "glow", ("points",)),
+    "cat_tabby": ("fur", (150, 120, 90), (90, 72, 56), "glow", ("stripes",)),
+    "cat_white": ("fur", (244, 244, 240), (226, 226, 222), "glow", ()),
+    "ocelot": ("fur", (232, 196, 110), (110, 80, 50), "glow", ("spots",)),
+    "chicken_cold": ("feather", (200, 190, 180), (150, 130, 120), "dot", ("beak",)),
+    "chicken_temperate": ("feather", (244, 244, 240), (230, 230, 226), "dot", ("beak",)),
+    "chicken_warm": ("feather", (200, 120, 60), (150, 80, 40), "dot", ("beak",)),
+    "copper_golem": ("metal", (196, 108, 80), (160, 80, 60), "none", ()),
+    "copper_golem_exposed": ("metal", (168, 126, 104), (140, 100, 80), "none", ()),
+    "copper_golem_weathered": ("metal", (108, 150, 116), (80, 120, 90), "none", ()),
+    "copper_golem_oxidized": ("metal", (82, 168, 140), (60, 130, 110), "none", ()),
+    "cow_cold": ("fur", (190, 150, 110), (240, 236, 226), "dot", ("patches", "snout_light")),
+    "cow_temperate": ("fur", (90, 66, 50), (240, 236, 226), "dot", ("patches", "snout_light")),
+    "cow_warm": ("fur", (170, 90, 50), (230, 200, 160), "dot", ("snout_light",)),
+    "mooshroom_brown": ("fur", (150, 110, 80), (230, 220, 200), "dot", ("patches", "snout_light")),
+    "mooshroom_red": ("fur", (170, 30, 30), (236, 230, 226), "dot", ("patches", "snout_light")),
+    "creaking": ("wood", (90, 76, 70), (60, 50, 48), "none", ()),
+    "creeper": ("skin", (80, 170, 70), (50, 120, 50), "creeper", ("patches",)),
+    "dolphin": ("smooth", (130, 150, 170), (220, 226, 232), "dot", ("belly",)),
+    "dragon": ("scale", (34, 30, 40), (60, 50, 70), "none", ()),
+    "dragon_exploding": ("glow", (240, 220, 250), (200, 160, 230), "none", ()),
+    "enderman": ("skin", (24, 22, 28), (36, 32, 42), "none", ()),
+    "endermite": ("chitin", (60, 50, 70), (120, 90, 150), "dot", ()),
+    "fox": ("fur", (226, 120, 50), (244, 236, 224), "dot", ("belly", "snout_light")),
+    "fox_snow": ("fur", (240, 240, 244), (210, 214, 224), "dot", ("snout_light",)),
+    "frog_cold": ("skin", (110, 160, 120), (210, 220, 200), "big", ("belly",)),
+    "frog_temperate": ("skin", (200, 130, 70), (236, 210, 170), "big", ("belly",)),
+    "frog_warm": ("skin", (210, 210, 200), (180, 120, 100), "big", ("belly",)),
+    "ghast": ("smooth", (240, 240, 240), (200, 200, 204), "ghast", ()),
+    "ghast_shooting": ("smooth", (240, 240, 240), (200, 200, 204), "ghast_open", ()),
+    "happy_ghast": ("smooth", (246, 246, 246), (210, 210, 214), "happy", ()),
+    "goat": ("fur", (236, 232, 222), (200, 192, 176), "dot", ("snout_light",)),
+    "guardian": ("scale", (90, 140, 130), (220, 120, 60), "guardian", ()),
+    "guardian_elder": ("scale", (200, 196, 180), (150, 130, 160), "guardian", ()),
+    "hoglin": ("fur", (170, 110, 90), (120, 70, 60), "dot", ("snout",)),
+    "zoglin": ("fur", (190, 140, 140), (120, 160, 110), "glow_red", ("snout",)),
+    "horse_black": ("fur", (40, 36, 38), (60, 54, 56), "dot", ("mane",)),
+    "horse_brown": ("fur", (120, 80, 50), (60, 40, 30), "dot", ("mane",)),
+    "horse_chestnut": ("fur", (160, 90, 50), (120, 60, 30), "dot", ("mane",)),
+    "horse_creamy": ("fur", (220, 190, 140), (190, 160, 110), "dot", ("mane",)),
+    "horse_darkbrown": ("fur", (80, 54, 40), (40, 28, 22), "dot", ("mane",)),
+    "horse_gray": ("fur", (130, 130, 134), (80, 80, 84), "dot", ("mane",)),
+    "horse_white": ("fur", (236, 234, 228), (200, 196, 188), "dot", ("mane",)),
+    "horse_skeleton": ("bone", (220, 216, 200), (150, 146, 136), "socket", ()),
+    "horse_zombie": ("skin", (90, 130, 80), (60, 90, 56), "dot", ("patches",)),
+    "donkey": ("fur", (130, 116, 104), (220, 214, 204), "dot", ("snout_light",)),
+    "mule": ("fur", (100, 70, 50), (60, 40, 30), "dot", ("mane",)),
+    "iron_golem": ("stone", (210, 206, 196), (110, 150, 80), "glow_red", ("vines",)),
+    "llama_brown": ("fur", (150, 110, 80), (120, 84, 60), "dot", ()),
+    "llama_creamy": ("fur", (230, 210, 170), (200, 180, 140), "dot", ()),
+    "llama_gray": ("fur", (150, 146, 140), (120, 116, 110), "dot", ()),
+    "llama_white": ("fur", (240, 238, 232), (214, 210, 204), "dot", ()),
+    "magmacube": ("slime", (90, 30, 20), (250, 160, 40), "glow", ("cracks",)),
+    "nautilus": ("smooth", (220, 210, 190), (190, 110, 70), "dot", ("stripes",)),
+    "zombie_nautilus": ("smooth", (120, 150, 120), (80, 110, 90), "glow", ("patches",)),
+    "zombie_nautilus_coral": ("smooth", (230, 110, 140), (240, 200, 80), "dot", ("spots",)),
+    "panda": ("fur", (240, 240, 236), (34, 34, 38), "panda", ()),
+    "panda_brown": ("fur", (230, 216, 196), (120, 84, 56), "panda", ()),
+    "parrot_blue": ("feather", (60, 100, 220), (240, 200, 60), "dot", ("beak",)),
+    "parrot_green": ("feather", (90, 190, 60), (240, 80, 60), "dot", ("beak",)),
+    "parrot_grey": ("feather", (180, 180, 184), (220, 70, 60), "dot", ("beak",)),
+    "parrot_red_blue": ("feather", (220, 40, 40), (60, 100, 220), "dot", ("beak",)),
+    "parrot_yellow_blue": ("feather", (240, 210, 60), (60, 140, 220), "dot", ("beak",)),
+    "phantom": ("skin", (70, 80, 120), (110, 130, 170), "none", ()),
+    "pig_cold": ("skin", (220, 170, 160), (240, 210, 200), "dot", ("snout", "patches")),
+    "pig_temperate": ("skin", (240, 166, 170), (230, 140, 150), "dot", ("snout",)),
+    "pig_warm": ("skin", (180, 110, 90), (120, 70, 60), "dot", ("snout", "spots")),
+    "piglin": ("skin", (226, 156, 150), (190, 110, 100), "dot", ("snout",)),
+    "piglin_brute": ("skin", (216, 146, 140), (120, 100, 80), "dot", ("snout",)),
+    "zombified_piglin": ("skin", (220, 150, 150), (120, 170, 100), "dot", ("snout", "patches")),
+    "rabbit_black": ("fur", (40, 38, 40), (70, 66, 70), "dot", ()),
+    "rabbit_brown": ("fur", (140, 100, 70), (200, 170, 140), "dot", ("belly",)),
+    "rabbit_caerbannog": ("fur", (244, 244, 244), (200, 30, 30), "glow_red", ()),
+    "rabbit_gold": ("fur", (230, 196, 120), (250, 230, 190), "dot", ("belly",)),
+    "rabbit_salt": ("fur", (180, 160, 140), (240, 240, 236), "dot", ("patches",)),
+    "rabbit_toast": ("fur", (240, 236, 230), (60, 50, 46), "dot", ("patches",)),
+    "rabbit_white": ("fur", (246, 246, 244), (230, 226, 224), "glow_red", ()),
+    "rabbit_white_splotched": ("fur", (246, 246, 244), (60, 56, 56), "dot", ("patches",)),
+    "ravager": ("fur", (90, 86, 80), (60, 56, 52), "dot", ("snout",)),
+    "sheep": ("skin", (220, 200, 190), (230, 214, 204), "dot", ()),
+    "silverfish": ("chitin", (150, 150, 156), (110, 110, 116), "dot", ("bands",)),
+    "slime": ("slime", (110, 190, 90), (70, 140, 60), "dot", ()),
+    "sniffer": ("fur", (150, 60, 40), (80, 150, 80), "dot", ("snout",)),
+    "snifflet": ("fur", (190, 90, 60), (110, 170, 90), "dot", ("snout",)),
+    "snow_golem": ("wool", (246, 248, 250), (230, 120, 30), "coal", ()),
+    "spider": ("fur", (60, 50, 46), (40, 32, 30), "none", ()),
+    "cave_spider": ("fur", (30, 70, 80), (20, 50, 56), "none", ()),
+    "squid": ("smooth", (50, 70, 110), (80, 100, 150), "big", ()),
+    "glow_squid": ("glow", (40, 150, 150), (120, 240, 200), "big", ("spots",)),
+    "strider": ("skin", (170, 50, 40), (110, 30, 30), "dot", ()),
+    "strider_cold": ("skin", (120, 100, 140), (80, 66, 100), "dot", ()),
+    "sulfur_cube": ("slime", (226, 214, 80), (180, 170, 50), "dot", ()),
+    "tadpole": ("smooth", (80, 60, 50), (50, 40, 36), "dot", ()),
+    "turtle": ("scale", (70, 140, 70), (150, 120, 70), "dot", ("shell",)),
+    "warden": ("skin", (24, 50, 60), (60, 120, 130), "none", ("spots",)),
+    "witch": ("skin", (140, 170, 110), (60, 40, 70), "dot", ()),
+    "wither": ("bone", (40, 40, 44), (70, 70, 74), "glow_blue", ()),
+    "wolf": ("fur", (210, 206, 200), (170, 160, 150), "dot", ("snout_dark",)),
+    "wolf_ashen": ("fur", (170, 170, 176), (220, 220, 222), "dot", ("snout_dark",)),
+    "wolf_black": ("fur", (40, 38, 40), (110, 100, 96), "dot", ()),
+    "wolf_chestnut": ("fur", (150, 90, 60), (230, 210, 190), "dot", ("belly",)),
+    "wolf_rusty": ("fur", (190, 100, 50), (220, 190, 150), "dot", ("belly",)),
+    "wolf_snowy": ("fur", (246, 246, 248), (220, 222, 230), "dot", ("snout_dark",)),
+    "wolf_spotted": ("fur", (220, 210, 190), (140, 100, 60), "dot", ("patches",)),
+    "wolf_striped": ("fur", (190, 160, 110), (90, 70, 50), "dot", ("stripes",)),
+    "wolf_woods": ("fur", (110, 84, 60), (200, 180, 150), "dot", ("belly",)),
+    "vex": ("glow", (190, 210, 230), (150, 170, 200), "glow_red", ()),
+    "evoker_fangs": ("bone", (200, 196, 180), (110, 100, 90), "none", ()),
+    "endermite": ("chitin", (60, 50, 70), (120, 90, 150), "dot", ()),
+    "fish_cod": ("scale", (170, 150, 110), (220, 210, 190), "dot", ("belly",)),
+    "fish_salmon": ("scale", (170, 80, 70), (240, 160, 130), "dot", ("belly",)),
+    "fish_pufferfish": ("skin", (230, 200, 70), (240, 240, 220), "big", ("spots",)),
+    "fish_tropical": ("scale", (240, 240, 240), (220, 220, 220), "dot", ()),
+    "bogged": ("bone", (190, 196, 170), (90, 120, 70), "socket", ("moss",)),
+    "parched": ("bone", (226, 206, 160), (170, 140, 100), "socket", ()),
+}
+
+
+def mob_key(path):
+    """entity/<folder>/<name>.png -> a MOBS key (without _baby, _angry, _tame and so on)."""
+    parts = path[7:-4].split("/")
+    name = parts[-1]
+    for suf in ("_baby",):
+        if name.endswith(suf):
+            name = name[: -len(suf)]
+    for suf in ("_angry_nectar", "_nectar", "_angry", "_tame", "_sleep", "_charging", "_shooting_b"):
+        if name.endswith(suf) and name[: -len(suf)] in MOBS:
+            return name[: -len(suf)]
+    if name in MOBS:
+        return name
+    if parts[0] == "fish":
+        return "fish_" + name.split("_")[0]
+    if name.startswith("wolf") and "wolf_" + name[5:].split("_")[0] in MOBS:
+        return "wolf_" + name[5:].split("_")[0]
+    if name.startswith("wolf"):
+        return "wolf"
+    for k in sorted(MOBS, key=len, reverse=True):
+        if name.startswith(k):
+            return k
+    return parts[0] if parts[0] in MOBS else None
+
+
+def paint_mob(path, info, rng, A, tex):
+    key = mob_key(path)
+    spec = MOBS.get(key)
+    if not spec:
+        return None
+    mat, c, c2, eyes, extras = spec
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    boxes = find_boxes(m)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    rgb = mat_fill(W, H, rng, "fur" if mat == "chitin" else mat, c, c2, A)
+    name = path.split("/")[-1][:-4]
+    if "patches" in extras:
+        pm = blob_mask(W, H, rng, max(3, W * H // 500), max(2, W / 14))
+        rgb[pm] = (rgb[pm] / C(c)) * C(c2)
+    if "spots" in extras:
+        pm = blob_mask(W, H, rng, max(6, W * H // 160), max(1, W / 40))
+        rgb[pm] = (rgb[pm] / C(c)) * C(c2)
+    if "stripes" in extras or "bands" in extras:
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        period = max(3, W // 16)
+        sel = (face >= RIGHT) & (((yy - 0) // max(1, period // 2)) % 2 == 1) if "bands" in extras \
+            else (face >= 0) & (((xx + (fy * 4).astype(int)) // period) % 2 == 1) & (fy > 0.2)
+        rgb[sel] = (rgb[sel] / C(c)) * C(c2)
+    if "belly" in extras:
+        sel = (face == BOTTOM) | ((face >= RIGHT) & (fy > 0.72))
+        rgb[sel] = mix_arr(rgb[sel], C(c2), 0.75)
+    if "points" in extras:
+        hb = head_box(boxes)
+        sel = (face >= 0) & (fy > 0.75)
+        rgb[sel] = mix_arr(rgb[sel], C(c2), 0.7)
+        if hb:
+            x, y, w, h = front_rect(hb)
+            rgb[y + h // 2:y + h, x:x + w] = mix_arr(rgb[y + h // 2:y + h, x:x + w], C(c2), 0.6)
+    if eyes == "panda":
+        hb1 = head_box(boxes)
+        for b in boxes:
+            if b is not hb1 and (b[3] >= 1.2 * b[2] and b[2] <= W // 8 or max(b[2], b[3], b[4]) <= 2):
+                u, v, w, h, d = b
+                rgb[v:v + d + h, u:u + 2 * d + 2 * w] = (rgb[v:v + d + h, u:u + 2 * d + 2 * w] / C(c)) * C(c2)
+    if "mane" in extras:
+        sel = (face == TOP) & (bid >= 0)
+        rgb[sel] = mix_arr(rgb[sel], C(c2), 0.6)
+    if "moss" in extras:
+        pm = blob_mask(W, H, rng, max(4, W * H // 300), max(1, W / 30))
+        rgb[pm] = mix_arr(rgb[pm], C(c2), 0.8)
+    if "vines" in extras:
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        vine = (np.abs(np.sin(xx * 0.7 + rng.random() * 6) * 3 + 6 - (yy % 24)) < 0.9) & (rng.random((H, W)) < 0.7)
+        rgb[vine] = C(c2)
+    if "cracks" in extras:
+        cr = cracks_mask(W, H, rng, max(4, W * H // 200))
+        rgb[cr] = C(c2)
+    if mat == "bone":
+        sel = (face >= RIGHT) & ((np.round(fy * 12) % 4) == 0)
+        rgb[sel] *= 0.82
+    hb0 = head_box(boxes, {"spider": (32, 4), "cave_spider": (32, 4)}.get(key))
+    for b in boxes:
+        u, v, w, h, d = b
+        if b is hb0 or max(w, h, d) > 4 or w * h * d > 16:
+            continue
+        near = hb0 and v <= hb0[1] + hb0[4] + hb0[3] + 2
+        if "beak" in extras and near:
+            col = (236, 170, 40) if w >= 3 or d >= 2 and h <= 2 else (210, 50, 40)
+            rgb[v:v + d + h, u:u + 2 * d + 2 * w] = col
+        elif ("snout" in extras or "snout_light" in extras) and d <= 2 and w >= 3 and h <= 4:
+            rgb[v:v + d + h, u:u + 2 * d + 2 * w] = lighten(c2, 0.1) if "snout_light" in extras else darken(c, 0.1)
+            if w >= 3:
+                rgb[v + d + h // 2, u + d] = darken(c, 0.6)
+                rgb[v + d + h // 2, u + d + w - 1] = darken(c, 0.6)
+    rgb = light_faces(rgb, face, fx, fy, A, edge=0.10)
+    # face details
+    prefer = {"spider": (32, 4), "cave_spider": (32, 4)}.get(key)
+    hb = head_box(boxes, prefer)
+    lid = None
+    for f in (path[:-4] + "_eyes.png", os.path.dirname(path) + "/" + key + "_eyes.png",
+              os.path.dirname(path) + "/spider_eyes.png" if "spider" in key else None,
+              "entity/enderdragon/dragon_eyes.png" if key == "dragon" else None):
+        if f and f in tex and f != path and "rects" in tex[f]:
+            lid = tex[f]
+            break
+    if lid and lid["w"] == W and lid["h"] == H:
+        em = ent_mask(lid)
+        rgb[em] = C((200, 80, 210)) if key in ("enderman", "dragon") else C((220, 40, 40)) \
+            if "spider" in key else C((140, 220, 240))
+    elif hb:
+        if "snout" in extras:
+            draw_snout(rgb, hb, darken(c, 0.12) if mat != "skin" else lighten(c2, 0.1), nostril=darken(c, 0.6))
+        if "snout_light" in extras:
+            draw_snout(rgb, hb, lighten(c2, 0.05), nostril=darken(c2, 0.6), wide=0.6, tall=0.32)
+        if "snout_dark" in extras:
+            draw_snout(rgb, hb, darken(c, 0.35), nostril=(20, 20, 20), wide=0.3, row=0.58, tall=0.2)
+        if "beak" in extras:
+            draw_snout(rgb, hb, (236, 170, 40), nostril=(150, 90, 20), wide=0.5, row=0.55, tall=0.2)
+        angry = "angry" in name
+        if eyes == "dot":
+            draw_eyes(rgb, None, hb, "dot", (200, 40, 30) if angry else (24, 22, 24))
+        elif eyes == "big":
+            draw_eyes(rgb, None, hb, "big", (200, 40, 30) if angry else (24, 22, 24))
+        elif eyes == "glow":
+            draw_eyes(rgb, None, hb, "glow", (120, 230, 90) if mat == "fur" else (250, 200, 60))
+        elif eyes == "glow_red":
+            draw_eyes(rgb, None, hb, "glow", (230, 50, 40))
+        elif eyes == "glow_blue":
+            draw_eyes(rgb, None, hb, "glow", (120, 200, 250))
+        elif eyes == "socket":
+            draw_eyes(rgb, None, hb, "dot", (30, 30, 34), gap=0.2, big=max(1, round(hb[2] / 4)))
+        elif eyes == "coal":
+            draw_eyes(rgb, None, hb, "dot", (30, 30, 34))
+            draw_mouth(rgb, hb, (30, 30, 34))
+        elif eyes == "creeper":
+            draw_eyes(rgb, None, hb, "dot", (24, 30, 24), row=0.38, gap=0.22, big=max(1, hb[2] // 4))
+            x, y, w, h = front_rect(hb)
+            s = max(1, w // 8)
+            rgb[y + round(h * 0.55):y + round(h * 0.9), x + w // 2 - s:x + w // 2 + s] = (24, 30, 24)
+        elif eyes in ("ghast", "ghast_open", "happy"):
+            x, y, w, h = front_rect(hb)
+            s = max(1, w // 8)
+            for sx in (x + w // 4 - s // 2, x + 3 * w // 4 - s // 2):
+                rgb[y + h // 3:y + h // 3 + (2 * s if eyes == "ghast_open" else s), sx:sx + s] = (40, 40, 44)
+            mh = 3 * s if eyes == "ghast_open" else s
+            if eyes == "happy":
+                rgb[y + 2 * h // 3, x + w // 3:x + 2 * w // 3] = (40, 40, 44)
+                rgb[y + h // 2:y + h // 2 + s, x + w // 8:x + w // 8 + 2 * s] = (240, 160, 170)
+                rgb[y + h // 2:y + h // 2 + s, x + 7 * w // 8 - 2 * s:x + 7 * w // 8] = (240, 160, 170)
+            else:
+                rgb[y + 3 * h // 5:y + 3 * h // 5 + mh, x + w // 3:x + 2 * w // 3] = (40, 40, 44)
+        elif eyes == "panda":
+            x, y, w, h = front_rect(hb)
+            s = max(2, w // 4)
+            for sx in (x + w // 4 - s // 2, x + 3 * w // 4 - s // 2):
+                rgb[y + h // 3:y + h // 3 + s, sx:sx + s] = darken(c2, 0.1)
+            draw_eyes(rgb, None, hb, "dot", (236, 236, 236) if c2[0] < 100 else (20, 20, 20), row=0.42)
+            draw_snout(rgb, hb, lighten(c, 0.05), nostril=(20, 20, 20), wide=0.3, row=0.62, tall=0.2)
+        elif eyes == "guardian":
+            x, y, w, h = front_rect(hb)
+            s = max(2, w // 4)
+            rgb[y + h // 2 - s // 2:y + h // 2 + s - s // 2, x + w // 2 - s // 2:x + w // 2 + s - s // 2] = (240, 236, 220)
+            rgb[y + h // 2 - 1:y + h // 2 + 1, x + w // 2 - 1:x + w // 2 + 1] = (200, 60, 50)
+    alpha = np.where(m, 255.0, 0.0)
+    if mat == "slime" and info.get("soft", 0) > 0.3:
+        alpha = np.where(m, 170.0, 0.0)
+    if mat == "glow" and info.get("soft", 0) > 0.3:
+        alpha = np.where(m, 200.0, 0.0)
+    return rgb, alpha
+
+
+def mix_arr(a, c, t):
+    return a * (1 - t) + c * t
+
+
+def cracks_mask(W, H, rng, n):
+    img = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(img)
+    for _ in range(n):
+        x, y = rng.random() * W, rng.random() * H
+        pts = [(x, y)]
+        for _ in range(int(rng.integers(2, 5))):
+            x += (rng.random() - 0.5) * W / 8
+            y += (rng.random() - 0.5) * H / 8
+            pts.append((x, y))
+        d.line(pts, fill=255, width=1)
+    return np.array(img) > 0
+
+
+# ---- people-shaped models: the player, zombies, skeletons, armour
+
+PEOPLE = {  # skin, hair, shirt, trousers, shoes (Ember's own characters)
+    "steve": ((200, 150, 110), (60, 40, 26), (50, 120, 170), (60, 60, 120), (60, 50, 44)),
+    "alex": ((236, 196, 160), (210, 110, 40), (90, 150, 70), (110, 80, 50), (70, 54, 40)),
+    "ari": ((220, 170, 130), (40, 30, 26), (220, 190, 70), (70, 90, 140), (40, 40, 44)),
+    "efe": ((120, 80, 56), (30, 24, 22), (200, 80, 70), (60, 60, 66), (230, 230, 230)),
+    "kai": ((210, 160, 120), (24, 24, 26), (70, 70, 80), (40, 90, 120), (200, 60, 50)),
+    "makena": ((100, 66, 48), (40, 30, 28), (240, 150, 50), (90, 60, 120), (60, 40, 30)),
+    "noor": ((180, 130, 96), (34, 26, 24), (120, 60, 130), (50, 50, 60), (110, 80, 60)),
+    "sunny": ((240, 210, 180), (240, 200, 100), (250, 220, 120), (70, 130, 190), (240, 240, 240)),
+    "zuri": ((90, 60, 44), (20, 18, 20), (60, 170, 150), (230, 220, 200), (180, 120, 60)),
+    "zombie": ((90, 140, 90), (60, 100, 64), (40, 130, 150), (70, 60, 110), (60, 60, 66)),
+    "husk": ((190, 170, 120), (140, 120, 80), (150, 130, 90), (110, 96, 70), (90, 80, 60)),
+    "drowned": ((80, 150, 150), (50, 110, 110), (90, 120, 110), (60, 90, 100), (50, 70, 70)),
+    "frostbite": ((160, 200, 220), (110, 150, 180), (100, 130, 160), (70, 90, 120), (60, 70, 90)),
+    "armorstand": ((164, 132, 80),) * 5,
+}
+
+
+def humanoid_regions(W, H):
+    """Name each pixel of the standard 64-wide people layout (64x32 or 64x64)."""
+    s = W / 64.0
+    reg = np.full((H, W), "", dtype=object)
+
+    def put_(x, y, w, h, n):
+        reg[int(y * s):int((y + h) * s), int(x * s):int((x + w) * s)] = n
+    put_(0, 0, 32, 16, "head")
+    put_(32, 0, 32, 16, "hat")
+    put_(16, 16, 24, 16, "body")
+    put_(0, 16, 16, 16, "leg")
+    put_(40, 16, 16, 16, "arm")
+    if H >= W:
+        put_(16, 32, 24, 16, "jacket")
+        put_(0, 32, 16, 16, "legx")
+        put_(40, 32, 16, 16, "armx")
+        put_(16, 48, 16, 16, "leg")
+        put_(0, 48, 16, 16, "legx")
+        put_(32, 48, 16, 16, "arm")
+        put_(48, 48, 16, 16, "armx")
+    return reg
+
+
+def person_boxes(W, H, slim=False, thin=False):
+    s = W // 64
+    a = 3 if slim else 2 if thin else 4
+    lim = 2 if thin else 4
+    bx = [(0, 0, 8, 8, 8), (32, 0, 8, 8, 8), (16, 16, 8, 12, 4), (40, 16, a, 12, lim), (0, 16, lim, 12, lim)]
+    if H >= W:
+        bx += [(16, 32, 8, 12, 4), (40, 32, a, 12, 4), (0, 32, 4, 12, 4), (16, 48, 4, 12, 4),
+               (0, 48, 4, 12, 4), (32, 48, a, 12, 4), (48, 48, a, 12, 4)]
+    return [tuple(v * s for v in b) for b in bx]
+
+
+def paint_person(path, info, rng, A, look, skeleton=False):
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    boxes = person_boxes(W, H, slim="/slim/" in path, thin=skeleton and H < W)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    reg = humanoid_regions(W, H)
+    skin, hair, shirt, pants, shoes = [C(x) for x in look]
+    rgb = np.zeros((H, W, 3)) + skin
+    n = nz2(W, H, rng)[..., None]
+    if skeleton:
+        rgb = rgb * (1 + n * 0.05 * A)
+        sel = (face >= RIGHT) & ((np.round(fy * 12) % 4) == 0)
+        rgb[sel] *= 0.8
+    else:
+        isbody = (reg == "body") | (reg == "jacket")
+        rgb[isbody] = shirt
+        rgb[(reg == "arm") | (reg == "armx")] = skin
+        sleeve = ((reg == "arm") | (reg == "armx")) & (face >= RIGHT) & (fy < 0.3)
+        rgb[sleeve] = shirt
+        top_arm = ((reg == "arm") | (reg == "armx")) & (face == TOP)
+        rgb[top_arm] = shirt
+        legs = (reg == "leg") | (reg == "legx")
+        rgb[legs] = pants
+        rgb[legs & (((face >= RIGHT) & (fy > 0.8)) | (face == BOTTOM))] = shoes
+        head = (reg == "head") | (reg == "hat")
+        rgb[head & ((face == TOP) | (face == BACK) | ((face >= RIGHT) & (fy < 0.25)))] = hair
+        rgb[(reg == "hat") & (face == FRONT) & (fy >= 0.25)] = hair
+        rgb = rgb * (1 + n * 0.05 * A)
+        # a belt and a collar
+        rgb[isbody & (face >= RIGHT) & (np.abs(fy - 0.68) < 0.04)] = pants * 0.6
+    rgb = light_faces(rgb, face, fx, fy, A, edge=0.08)
+    hb = head_box(boxes, (0, 0))
+    if hb and (reg[hb[1] + hb[4], hb[0] + hb[4]] == "head"):
+        x, y, w, h = front_rect(hb)
+        if skeleton:
+            draw_eyes(rgb, None, hb, "dot", (34, 32, 34), row=0.45, gap=0.22, big=max(1, w // 4))
+            rgb[y + round(h * 0.62), x + w // 2] = (50, 46, 46)
+            rgb[y + round(h * 0.8), x + w // 4:x + 3 * w // 4] = (80, 76, 72)
+        else:
+            draw_eyes(rgb, None, hb, "big", (40, 60, 110), row=0.52, gap=0.22)
+            draw_mouth(rgb, hb, darken(tuple(skin), 0.35), row=0.78, wide=0.3)
+            rgb[y:y + max(1, h // 8 + 1), x:x + w] = hair
+    alpha = np.where(m, 255.0, 0.0)
+    return rgb, alpha
+
+
+ARMOR_C = {"leather": (200, 200, 200), "chainmail": (160, 162, 168), "iron": (220, 222, 226),
+           "gold": (240, 200, 70), "diamond": (90, 220, 210), "netherite": (70, 64, 70), "copper": (214, 124, 90),
+           "turtle_scute": (90, 160, 80), "armadillo_scute": (180, 120, 110)}
+
+
+def paint_armor(path, info, rng, A):
+    name = path.split("/")[-1][:-4]
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    boxes = find_boxes(m)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    overlay = name.endswith("_overlay")
+    base = name.replace("_overlay", "")
+    c = ARMOR_C.get(base, (180, 180, 180))
+    if overlay:
+        c = (120, 84, 54) if base == "leather" else lighten(c, 0.3)
+    rgb = mat_fill(W, H, rng, "metal", c, None, A)
+    alpha = np.where(m, 255.0, 0.0)
+    if base == "chainmail":
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        holes = ((xx % 2) == 1) & ((yy % 2) == 1)
+        alpha[holes & m] = 0
+    if base in ("leather",) and not overlay:
+        rgb = mat_fill(W, H, rng, "cloth", c, None, A)
+    if base in ("turtle_scute", "armadillo_scute"):
+        rgb = mat_fill(W, H, rng, "scale", c, None, A)
+    # plates: a lighter rim at the top of every side face and rivets at the corners
+    sel = (face >= RIGHT) & (fy < 0.12)
+    rgb[sel] *= 1.12
+    sel = (face >= RIGHT) & (fy > 0.9)
+    rgb[sel] *= 0.85
+    rgb = light_faces(rgb, face, fx, fy, A, edge=0.14)
+    return rgb, alpha
+
+
+# ---- villagers and illagers (head 8x10x8 at the top left)
+
+VILLAGER_TYPE = {"desert": (214, 186, 120), "jungle": (90, 120, 60), "plains": (130, 96, 64),
+                 "savanna": (190, 110, 60), "snow": (230, 236, 244), "swamp": (70, 100, 80), "taiga": (80, 60, 50)}
+PROFESSION = {"armorer": (60, 60, 66), "butcher": (240, 240, 240), "cartographer": (220, 210, 170),
+              "cleric": (130, 60, 140), "farmer": (220, 180, 90), "fisherman": (220, 190, 120),
+              "fletcher": (110, 140, 70), "leatherworker": (150, 90, 50), "librarian": (240, 236, 220),
+              "mason": (110, 110, 116), "nitwit": (60, 130, 60), "shepherd": (240, 240, 240),
+              "toolsmith": (40, 40, 44), "weaponsmith": (50, 50, 54)}
+LEVEL = {"stone": (130, 130, 134), "iron": (230, 230, 232), "gold": (246, 206, 60),
+         "emerald": (60, 210, 110), "diamond": (90, 230, 230)}
+ILLAGER = {"evoker": ((150, 156, 156), (30, 30, 36), (230, 200, 60)),
+           "illusioner": ((150, 156, 156), (40, 70, 140), (200, 200, 210)),
+           "pillager": ((150, 156, 156), (90, 70, 60), (60, 60, 66)),
+           "vindicator": ((150, 156, 156), (60, 60, 70), (120, 30, 30)),
+           "wandering_trader": ((210, 160, 120), (40, 90, 170), (220, 190, 80)),
+           "witch": ((140, 170, 110), (70, 40, 90), (60, 100, 50)),
+           "villager": ((190, 140, 100), (130, 96, 64), (110, 80, 50)),
+           "zombie_villager": ((90, 140, 90), (80, 100, 70), (60, 80, 60))}
+
+
+def paint_villager(path, info, rng, A, tex):
+    parts = path[7:-4].split("/")
+    name = parts[-1]
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    boxes = find_boxes(m)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    zombie = parts[0] == "zombie_villager"
+    folder = parts[1] if len(parts) > 2 else ""
+    if folder in ("type", "baby") or folder == "":
+        if folder == "type":
+            c = VILLAGER_TYPE.get(name, (130, 96, 64))
+            mat = "cloth"
+        elif folder == "baby":
+            c = VILLAGER_TYPE.get(name, (130, 96, 64))
+            mat = "cloth"
+        else:
+            key = parts[0] if parts[0] in ILLAGER else name if name in ILLAGER else \
+                ("zombie_villager" if zombie else "villager")
+            skin, robe, accent = ILLAGER.get(key, ILLAGER["villager"])
+            rgb = mat_fill(W, H, rng, "cloth", robe, None, A)
+            hb = head_box(boxes, (0, 0))
+            if hb:
+                u, v, w, h, d = hb
+                rgb[v:v + d + h, u:u + 2 * d + 2 * w] = skin
+                # nose: the small box just right of the head
+                for b in boxes:
+                    if b is not hb and b[1] == 0 and b[0] > u + 2 * d + 2 * w - 1 and b[2] <= 3:
+                        bu, bv, bw, bh, bd = b
+                        rgb[bv:bv + bd + bh, bu:bu + 2 * bd + 2 * bw] = darken(skin, 0.08)
+            sel = (face >= RIGHT) & (fy > 0.9) & (bid >= 0)
+            rgb[sel] = mix_arr(rgb[sel], C(accent), 0.8)
+            rgb = rgb * (1 + nz2(W, H, rng)[..., None] * 0.05 * A)
+            rgb = light_faces(rgb, face, fx, fy, A, edge=0.09)
+            if hb:
+                draw_eyes(rgb, None, hb, "big", (60, 140, 70) if not zombie else (200, 60, 40), row=0.48, gap=0.2)
+                x, y, w, h = front_rect(hb)
+                rgb[y + round(h * 0.25), x + 1:x + w - 1] = darken(skin, 0.4)  # brow
+            return rgb, np.where(m, 255.0, 0.0)
+    elif folder == "profession":
+        c = PROFESSION.get(name, (120, 120, 120))
+        mat = "cloth"
+    elif folder == "profession_level":
+        c = LEVEL.get(name, (200, 200, 200))
+        mat = "metal"
+    else:
+        c, mat = (130, 100, 70), "cloth"
+    if zombie:
+        c = mix(c, (90, 120, 80), 0.25)
+    rgb = mat_fill(W, H, rng, mat, c, None, A)
+    rgb = light_faces(rgb, face, fx, fy, A, edge=0.12)
+    return rgb, np.where(m, 255.0, 0.0)
+
+
+# ---- things that aren't animals
+
+def paint_material(info, rng, A, mat, c, c2=None, edge=0.14, alpha_v=255.0):
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    boxes = find_boxes(m)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    if mat == "planks":
+        rgb = mat_fill(W, H, rng, "wood", c, None, A)
+    else:
+        rgb = mat_fill(W, H, rng, mat, c, c2, A)
+    rgb = light_faces(rgb, face, fx, fy, A, edge=edge)
+    return rgb, np.where(m, alpha_v, 0.0), (m, boxes, face, fx, fy)
+
+
+def chest_colours(name):
+    if name.startswith("copper"):
+        st = name.split("_")[1] if "_" in name and name.split("_")[1] in ("exposed", "weathered", "oxidized") else ""
+        c = COPPER_STAGES.get(st + "_" if st else "", COPPER_STAGES[""])
+        return "metal", c, darken(c, 0.4)
+    if name.startswith("christmas"):
+        return "wood", (180, 40, 40), (240, 230, 220)
+    if name.startswith("ender"):
+        return "stone", (30, 44, 44), (60, 160, 140)
+    if name.startswith("trapped"):
+        return "wood", (150, 110, 64), (200, 60, 50)
+    return "wood", (160, 120, 70), (200, 200, 206)
+
+
+def unit_pattern(name, w, h):
+    """Ember's own banner and shield patterns as a 0/1 mask of w x h."""
+    yy, xx = np.mgrid[0:h, 0:w]
+    u = (xx + 0.5) / w
+    v = (yy + 0.5) / h
+    t = 1.0 / 3
+    f = {
+        "base": u >= 0,
+        "border": (u < 0.1) | (u > 0.9) | (v < 0.06) | (v > 0.94),
+        "curly_border": ((u < 0.12) | (u > 0.88) | (v < 0.07) | (v > 0.93)) & (((xx + yy) % 4) < 2),
+        "bricks": ((yy % 4) == 0) | (((xx + (yy // 4) % 2 * 3) % 6) == 0),
+        "circle": ((u - 0.5) ** 2 * (w / h) ** 2 * 4 + (v - 0.5) ** 2 * 4) < 0.08,
+        "cross": (np.abs(u - v * w / h * (h / w)) < 0.1) | (np.abs(u - (1 - v)) < 0.1),
+        "straight_cross": (np.abs(u - 0.5) < 0.1) | (np.abs(v - 0.5) < 0.06),
+        "diagonal_left": u + v < 1,
+        "diagonal_right": u > v,
+        "diagonal_up_left": u < v,
+        "diagonal_up_right": u + v > 1,
+        "gradient": (np.random.default_rng(1).random((h, w)) < (1 - v)),
+        "gradient_up": (np.random.default_rng(2).random((h, w)) < v),
+        "half_horizontal": v < 0.5,
+        "half_horizontal_bottom": v >= 0.5,
+        "half_vertical": u < 0.5,
+        "half_vertical_right": u >= 0.5,
+        "rhombus": (np.abs(u - 0.5) * 2 + np.abs(v - 0.5) * 2) < 0.55,
+        "small_stripes": (((xx * 8) // w) % 2 == 1),
+        "square_bottom_left": (u < t) & (v > 1 - t * w / h * 1.0),
+        "square_bottom_right": (u > 1 - t) & (v > 1 - t * w / h),
+        "square_top_left": (u < t) & (v < t * w / h),
+        "square_top_right": (u > 1 - t) & (v < t * w / h),
+        "stripe_bottom": v > 1 - t,
+        "stripe_top": v < t,
+        "stripe_left": u < t,
+        "stripe_right": u > 1 - t,
+        "stripe_center": np.abs(u - 0.5) < t / 2,
+        "stripe_middle": np.abs(v - 0.5) < t / 2,
+        "stripe_downleft": np.abs(u - (1 - v)) < 0.12,
+        "stripe_downright": np.abs(u - v) < 0.12,
+        "triangle_bottom": v > 1 - (0.5 - np.abs(u - 0.5)) * 0.8,
+        "triangle_top": v < (0.5 - np.abs(u - 0.5)) * 0.8,
+        "triangles_bottom": v > 1 - ((u * 4) % 1 < 0.5) * 0.08 - 0.04 * ((u * 8) % 1),
+        "triangles_top": v < ((u * 4) % 1 < 0.5) * 0.08 + 0.04 * ((u * 8) % 1),
+    }.get(name)
+    if f is not None:
+        return f
+    cx, cy = 0.5, 0.42
+    r2 = (u - cx) ** 2 * (w / h) ** 2 + (v - cy) ** 2
+    if name == "creeper":  # a grumpy face
+        return (((np.abs(u - 0.32) < 0.09) | (np.abs(u - 0.68) < 0.09)) & (np.abs(v - 0.36) < 0.04)) | \
+               ((np.abs(u - 0.5) < 0.22) & (np.abs(v - 0.55) < 0.025))
+    if name == "skull":
+        return ((r2 < 0.03) & ~(((np.abs(u - 0.4) < 0.06) | (np.abs(u - 0.6) < 0.06)) & (np.abs(v - 0.4) < 0.03))) | \
+               ((np.abs(u - 0.5) < 0.14) & (np.abs(v - 0.55) < 0.03))
+    if name == "flower":
+        ang = np.arctan2(v - cy, (u - cx) * w / h)
+        rr = np.sqrt(r2)
+        return (rr < 0.04) | ((rr < 0.14 + 0.05 * np.cos(ang * 5)) & (rr > 0.07))
+    if name == "globe":
+        rr = np.sqrt(r2)
+        return (rr < 0.17) & ~(((v - cy + 0.2) * 40).astype(int) % 3 == 0)
+    if name == "mojang":  # Ember's flame
+        rr = np.sqrt(((u - 0.5) * w / h) ** 2 + (v - 0.5) ** 2 * 0.5)
+        return (rr < 0.13 - (0.5 - v) * 0.12) & (v > 0.3) & (v < 0.62)
+    if name == "piglin":
+        return ((np.abs(u - 0.5) < 0.2) & (np.abs(v - 0.5) < 0.06) &
+                ~((np.abs(u - 0.43) < 0.03) | (np.abs(u - 0.57) < 0.03))) | \
+               (((np.abs(u - 0.3) < 0.05) | (np.abs(u - 0.7) < 0.05)) & (np.abs(v - 0.38) < 0.03))
+    if name in ("flow", "guster"):
+        ang = np.arctan2(v - 0.5, (u - 0.5) * w / h)
+        rr = np.sqrt(((u - 0.5) * w / h) ** 2 + (v - 0.5) ** 2)
+        k = 3 if name == "flow" else 2
+        return (np.abs(((rr * 30 - ang * k) % (2 * np.pi)) - np.pi) < 0.9) & (rr < 0.22)
+    return np.zeros((h, w), bool)
+
+
+tex_shield_face = None
+
+
+def paint_pattern(path, info, kind):
+    name = path.split("/")[-1][:-4]
+    W, H = info["w"], info["h"]
+    rgb = np.zeros((H, W, 3)) + 250.0
+    alpha = np.zeros((H, W))
+    if kind == "banner":
+        faces = [(1, 1, 20, 40, False), (22, 1, 20, 40, True)]
+    else:
+        x0, y0, x1, y1 = (tex_shield_face or [2, 2, 12, 22])
+        faces = [(x0, y0, x1 - x0, y1 - y0, False)]
+    for x, y, w, h, flip in faces:
+        pm = unit_pattern(name, w, h)
+        if flip:
+            pm = pm[:, ::-1]
+        alpha[y:y + h, x:x + w] = np.where(pm, 255.0, 0.0)
+    if name == "base":
+        alpha = np.where(ent_mask(info), 255.0, 0.0)
+    return rgb, alpha
+
+
+def paint_special(path, info, rng, A, tex):
+    """Entities that aren't creatures. Returns (rgb, alpha) or None."""
+    parts = path[7:-4].split("/")
+    folder, name = parts[0], parts[-1]
+    W, H = info["w"], info["h"]
+    if folder in ("banner", "shield") and name not in ("banner_base", "shield_base", "shield_base_nopattern"):
+        return paint_pattern(path, info, folder)
+    if folder == "banner" and name == "banner_base":
+        rgb, a, (m, *_r) = paint_material(info, rng, A, "planks", (160, 120, 70))
+        cloth = mat_fill(W, H, rng, "cloth", (236, 236, 232), None, A)
+        rgb[:41, :42] = cloth[:41, :42]
+        return rgb, a
+    if folder == "shield":
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "planks", (150, 112, 70))
+        if name == "shield_base_nopattern":
+            rim = (face == FRONT) & ((fx < 0.12) | (fx > 0.88) | (fy < 0.06) | (fy > 0.94))
+            rgb[rim] = (150, 150, 156)
+        return rgb, a
+    if folder in ("boat", "chest_boat"):
+        c = WOODS.get(name, WOODS["oak"])[0]
+        rgb, a, _ = paint_material(info, rng, A, "planks", c)
+        return rgb, a
+    if folder == "chest":
+        mat, c, c2 = chest_colours(name)
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "planks" if mat == "wood" else mat, c)
+        # a darker band round the lid and a latch
+        sel = (face >= RIGHT) & ((fy > 0.86) | (fy < 0.1))
+        rgb[sel] *= 0.75
+        for b in boxes:
+            u, v, w, h, d = b
+            if w <= 3 and h <= 5:
+                rgb[v:v + d + h, u:u + 2 * d + 2 * w] = c2
+        return rgb, a
+    if folder == "shulker":
+        if name == "spark":
+            rgb, a, _ = paint_material(info, rng, A, "glow", (240, 220, 250))
+            return rgb, a
+        dye = name[8:] if name.startswith("shulker_") else "purple"
+        c = DYES.get(dye, (150, 100, 160))
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "scale", c)
+        hb = head_box([b for b in boxes if b[1] >= H * 0.6])
+        if hb:
+            u, v, w, h, d = hb
+            rgb[v:v + d + h, u:u + 2 * d + 2 * w] = lighten(c, 0.55)
+            draw_eyes(rgb, None, hb, "dot", (30, 30, 34))
+        return rgb, a
+    if folder == "cushion":
+        dye = name[:-8]
+        rgb, a, _ = paint_material(info, rng, A, "wool", DYES.get(dye, (200, 200, 200)))
+        return rgb, a
+    if folder == "decorated_pot":
+        clay = (160, 96, 70)
+        if "pattern" in name:
+            rgb = mat_fill(W, H, rng, "stone", clay, None, A)
+            img = np.array(sherd_icon(name.replace("_pottery_pattern", "_pottery_sherd"), rng)).astype(int)
+            want = np.array(darken(CLAY, 0.55)).astype(int)
+            mark = (np.abs(img[..., :3] - want).sum(axis=2) <= 3) & (img[..., 3] > 0)
+            rgb[mark] = darken(clay, 0.55)
+            rgb[[0, -1], :] *= 0.8
+            return rgb, np.full((H, W), 255.0)
+        rgb, a, _ = paint_material(info, rng, A, "stone", clay)
+        if name == "decorated_pot_side":
+            return rgb, np.full((H, W), 255.0)
+        return rgb, a
+    if folder == "equipment":
+        sub = parts[1]
+        if sub.startswith("humanoid") or sub == "horse_body" or sub == "nautilus_body" or sub == "wolf_body":
+            return paint_armor(path, info, rng, A)
+        if sub == "llama_body":
+            dye = name
+            c = DYES.get(dye, (60, 90, 170) if name.startswith("trader") else (200, 200, 200))
+            rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "wool", c)
+            band = (face >= 0) & ((np.round(fy * 10) % 4) == 0)
+            rgb[band] = lighten(c, 0.3) if dye != "white" else (200, 60, 50)
+            return rgb, a
+        if sub == "happy_ghast_body":
+            dye = name[:-8]
+            c = DYES.get(dye, (200, 200, 200))
+            rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "cloth", c)
+            strap = (face >= 0) & ((np.abs(fx - 0.5) < 0.08) | (np.abs(fy - 0.5) < 0.06))
+            rgb[strap] = (110, 74, 44)
+            return rgb, a
+        if sub == "wings":
+            rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "feather", (130, 120, 150))
+            return rgb, a
+        # saddles
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "cloth", (120, 70, 40))
+        rgb[(face >= 0) & (fy > 0.85)] = (180, 180, 186)
+        return rgb, a
+    if folder == "projectiles" or folder == "trident":
+        m = ent_mask(info)
+        xx = np.arange(W)[None, :] + np.zeros((H, 1))
+        if "arrow" in name:
+            shaft = (200, 180, 60) if "spectral" in name else (130, 100, 64)
+            rgb = np.zeros((H, W, 3)) + shaft
+            rgb[xx < W * 0.16] = (240, 240, 240) if "tipped" in name else (150, 150, 156)
+            rgb[xx > W * 0.38] = (236, 236, 230)
+            return rgb, np.where(m, 255.0, 0.0)
+        if name == "wind_charge":
+            rgb, a, _ = paint_material(info, rng, A, "glow", (200, 210, 250))
+            return rgb, np.where(m, 200.0, 0.0)
+        rgb, a, _ = paint_material(info, rng, A, "metal", (70, 160, 150))
+        if name == "trident_riptide":
+            return rgb, np.where(m, 180.0, 0.0)
+        return rgb, a
+    if folder == "experience":
+        rgb = np.zeros((H, W, 3)) + (240, 250, 200)
+        alpha = np.zeros((H, W))
+        cell = W // 4
+        yy, xx = np.mgrid[0:cell, 0:cell]
+        for i in range(16):
+            r = 1.5 + i * (cell / 2 - 2) / 15
+            cx, cy = (i % 4) * cell, (i // 4) * cell
+            d = np.sqrt((xx + 0.5 - cell / 2) ** 2 + (yy + 0.5 - cell / 2) ** 2)
+            alpha[cy:cy + cell, cx:cx + cell] = np.where(d < r, 255.0, 0.0)
+            rgb[cy:cy + cell, cx:cx + cell][d < r * 0.5] = (255, 255, 240)
+        return rgb, alpha
+    if folder in ("beacon", "end_portal") and "beam" in name or folder == "end_crystal" and "beam" in name:
+        xx = np.arange(W)[None, :] + np.zeros((H, 1))
+        col = nz2(W, H, rng, base=2) * 0.5 + 0.5
+        rgb = np.zeros((H, W, 3)) + ((250, 250, 250) if folder == "beacon" else (230, 200, 250))
+        alpha = 150 + 100 * col
+        return rgb, alpha
+    if folder == "end_portal":
+        rgb = np.zeros((H, W, 3)) + (6, 8, 16)
+        stars = rng.random((H, W)) < 0.015
+        hue = rng.random((H, W))
+        rgb[stars] = np.stack([150 + 100 * hue, 200 * (1 - hue) + 50, 250 - 40 * hue], -1)[stars]
+        return rgb, np.full((H, W), 255.0)
+    if folder == "end_crystal":
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "glow", (220, 180, 240))
+        for b in boxes:
+            u, v, w, h, d = b
+            if w >= 10:
+                rgb[v:v + d + h, u:u + 2 * d + 2 * w] = (50, 40, 60)
+                a[v:v + d + h, u:u + 2 * d + 2 * w] = 255
+            else:
+                frame = (fx < 0.15) | (fx > 0.85) | (fy < 0.15) | (fy > 0.85)
+                sel = (np.arange(H)[:, None] >= v) & (np.arange(H)[:, None] < v + d + h) & \
+                      (np.arange(W)[None, :] >= u) & (np.arange(W)[None, :] < u + 2 * d + 2 * w)
+                a[sel & m] = np.where(frame[sel & m], 230.0, 110.0)
+        return rgb, a
+    if folder == "conduit":
+        if name in ("wind", "wind_vertical"):
+            return None
+        if "eye" in name:
+            rgb, a, _ = paint_material(info, rng, A, "smooth", (230, 220, 190))
+            if name == "open_eye":
+                m = ent_mask(info)
+                ys, xs = np.nonzero(m)
+                if len(ys):
+                    cy, cx = int(ys.mean()), int(xs.mean())
+                    rgb[cy - 1:cy + 1, cx - 1:cx + 1] = (40, 140, 170)
+            else:
+                rgb[:] = (150, 130, 110)
+            return rgb, a
+        rgb, a, _ = paint_material(info, rng, A, "stone", (150, 120, 80) if name == "cage" else (100, 160, 150))
+        return rgb, a
+    if folder == "bell":
+        rgb, a, _ = paint_material(info, rng, A, "metal", (236, 196, 64))
+        return rgb, a
+    if folder == "enchantment":
+        rgb, a, (m, boxes, face, fx, fy) = paint_material(info, rng, A, "cloth", (120, 40, 40))
+        yy = np.arange(H)[:, None] + np.zeros((1, W))
+        rgb[(yy >= 10) & m] = (236, 230, 210)
+        return rgb, a
+    if folder == "minecart":
+        rgb, a, _ = paint_material(info, rng, A, "metal", (150, 152, 158))
+        return rgb, a
+    if folder == "armorstand":
+        rgb, a, _ = paint_material(info, rng, A, "planks", (170, 136, 84))
+        return rgb, a
+    if folder in ("lead_knot", "fishing"):
+        rgb, a, _ = paint_material(info, rng, A, "cloth", (150, 110, 70) if folder == "lead_knot" else (200, 200, 206))
+        return rgb, a
+    if folder == "guardian" and "beam" in name:
+        rgb, a, _ = paint_material(info, rng, A, "glow", (250, 230, 240))
+        return rgb, a
+    if folder == "illager" and name == "evoker_fangs":
+        rgb, a, _ = paint_material(info, rng, A, "bone", (210, 206, 190))
+        return rgb, a
+    if folder == "llama" and name == "llama_spit" or folder == "enderdragon" and name == "dragon_fireball":
+        rgb, a, _ = paint_material(info, rng, A, "glow", (230, 230, 210) if "spit" in name else (200, 80, 220))
+        return rgb, a
+    if folder == "bee" and name == "bee_stinger":
+        rgb, a, _ = paint_material(info, rng, A, "smooth", (40, 36, 30))
+        return rgb, a
+    return None
+
+
+EYES_LAYER = {"spider_eyes": (230, 40, 40), "enderman_eyes": (210, 100, 240), "phantom_eyes": (120, 240, 120),
+              "dragon_eyes": (210, 100, 240), "creaking_eyes": (250, 160, 60), "breeze_eyes": (200, 230, 255)}
+
+
+def paint_layer(path, info, rng, A, tex):
+    """Overlay layers: eyes, collars, wool, markings, cracks and clothes."""
+    parts = path[7:-4].split("/")
+    folder, name = parts[0], parts[-1]
+    W, H = info["w"], info["h"]
+    m = ent_mask(info)
+    if name in EYES_LAYER or name.startswith("copper_golem_eyes"):
+        c = EYES_LAYER.get(name, (120, 230, 240))
+        rgb = np.zeros((H, W, 3)) + c
+        return rgb, np.where(m, 255.0, 0.0)
+    if name.endswith("_collar") or name.startswith("cat_collar") or name.startswith("wolf_collar"):
+        rgb, a, _ = paint_material(info, rng, A, "cloth", (236, 236, 236))
+        return rgb, a
+    if folder == "sheep" and "wool" in name:
+        rgb, a, _ = paint_material(info, rng, A, "wool", (244, 244, 244), edge=0.06)
+        return rgb, a
+    if folder == "horse" and "markings" in name:
+        base = tex.get("entity/horse/horse_brown" + ("_baby" if "baby" in name else "") + ".png")
+        if not base or "rects" not in base:
+            return None
+        bm = ent_mask(base)
+        kind = name.replace("horse_markings_", "").replace("_baby", "")
+        alpha = np.zeros((H, W))
+        col = (245, 245, 245) if kind != "blackdots" else (30, 28, 30)
+        if kind in ("whitedots", "blackdots"):
+            sel = blob_mask(W, H, rng, W * H // 90, max(1, W / 40))
+        elif kind == "whitefield":
+            sel = blob_mask(W, H, rng, W * H // 400, max(2, W / 10))
+        else:  # white socks and a blaze
+            yy = np.arange(H)[:, None] + np.zeros((1, W))
+            sel = (yy > H * 0.8)
+        alpha[sel & bm] = 255
+        return np.zeros((H, W, 3)) + col, alpha
+    if folder == "fish" and "pattern" in name:
+        base = tex.get("entity/fish/" + name.split("_pattern")[0] + ".png")
+        if not base or "rects" not in base:
+            return None
+        bm = ent_mask(base)
+        k = int(name[-1])
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        pats = [(xx // 3) % 2 == 0, (yy // 2) % 2 == 0, blob_mask(W, H, rng, 30, 1.2),
+                (xx + yy) % 4 < 2, xx > W * 0.5, blob_mask(W, H, rng, 8, 3)]
+        sel = pats[(k - 1) % 6] & bm
+        return np.zeros((H, W, 3)) + 245, np.where(sel, 255.0, 0.0)
+    if "crackiness" in name:
+        base_p = "entity/iron_golem/iron_golem.png" if folder == "iron_golem" else \
+            "entity/equipment/wolf_body/armadillo_scute.png"
+        base = tex.get(base_p)
+        if not base or "rects" not in base or (base["w"], base["h"]) != (W, H):
+            return None
+        bm = ent_mask(base)
+        n = {"low": 6, "medium": 14, "high": 26}[name.split("_")[-1]] * max(1, W * H // 4096)
+        cr = cracks_mask(W, H, rng, n) & bm
+        return np.zeros((H, W, 3)) + (50, 46, 44), np.where(cr, 255.0, 0.0)
+    if folder == "warden" and name != "warden":
+        base = tex.get("entity/warden/warden.png")
+        if name == "warden_heart" or not base or "rects" not in base:
+            rgb = np.zeros((H, W, 3)) + (60, 230, 230)
+            return rgb, np.where(m, 255.0, 0.0)
+        bm = ent_mask(base)
+        sel = blob_mask(W, H, rng, 40 if "bioluminescent" in name else 24, 2.5) & bm
+        return np.zeros((H, W, 3)) + (80, 240, 230), np.where(sel, 255.0, 0.0)
+    if name.endswith("_overlay") or name.endswith("_outer_layer") or name.endswith("_outer_layer_baby"):
+        c = {"bogged": (80, 120, 60), "stray": (140, 150, 160), "drowned": (60, 140, 110),
+             "frostbite": (200, 230, 250)}.get(name.split("_")[0], (130, 130, 130))
+        rgb, a, _ = paint_material(info, rng, A, "cloth", c)
+        return rgb, a
+    if name in ("creeper_armor", "wither_armor"):
+        xx, yy = np.meshgrid(np.arange(W), np.arange(H))
+        sw = ((xx + yy) // 3) % 4 == 0
+        rgb = np.zeros((H, W, 3)) + ((120, 180, 250) if "creeper" in name else (200, 170, 250))
+        return rgb, np.where(sw, 220.0, 0.0)
+    if name == "happy_ghast_ropes":
+        rgb, a, _ = paint_material(info, rng, A, "cloth", (150, 110, 70))
+        return rgb, a
+    if name == "breeze_wind":
+        rgb, a, _ = paint_material(info, rng, A, "glow", (220, 230, 250))
+        return rgb, np.where(m, 140.0, 0.0)
+    return None
+
+
+SKELETONS = {"skeleton": (226, 224, 214), "stray": (200, 214, 220), "wither_skeleton": (52, 52, 56),
+             "bogged": (190, 196, 170), "parched": (226, 206, 160)}
+
+
+def entity_texture(path, info, rng, A, tex):
+    parts = path[7:-4].split("/")
+    folder, name = parts[0], parts[-1]
+    if "rects" not in info:
+        got = paint_special(path, info, rng, A, tex)
+        return got
+    got = paint_layer(path, info, rng, A, tex)
+    if got:
+        return got
+    got = paint_special(path, info, rng, A, tex)
+    if got:
+        return got
+    if folder == "player":
+        return paint_person(path, info, rng, A, PEOPLE.get(name, PEOPLE["steve"]))
+    if folder == "zombie":
+        key = name.replace("_baby", "")
+        return paint_person(path, info, rng, A, PEOPLE.get(key, PEOPLE["zombie"]))
+    if folder == "skeleton" and name in SKELETONS:
+        c = SKELETONS[name]
+        return paint_person(path, info, rng, A, (c,) * 5, skeleton=True)
+    if folder in ("villager", "zombie_villager", "wandering_trader", "witch") or \
+            folder == "illager" and name in ILLAGER:
+        return paint_villager(path, info, rng, A, tex)
+    if folder == "armorstand":
+        return paint_person(path, info, rng, A, PEOPLE["armorstand"])
+    return paint_mob(path, info, rng, A, tex)
+
+
+def entity_textures(tex, pack, st):
+    global tex_shield_face
+    sb = tex.get("entity/shield/base.png", {}).get("rects")
+    if sb:
+        tex_shield_face = [min(r[0] for r in sb), min(r[1] for r in sb), max(r[2] for r in sb), max(r[3] for r in sb)]
+    files, done = {}, 0
+    A = st["A"]
+    for k in sorted(t for t in tex if t.startswith("entity/")):
+        info = tex[k]
+        if info.get("frames", 1) > 1:
+            continue
+        rng = np.random.default_rng(seed(pack, k))
+        got = entity_texture(k, info, rng, A, tex)
+        if not got:
+            continue
+        rgb, alpha = got
+        tinted = any(s in k for s in ("/banner/", "/shield/", "sheep_wool", "_collar", "leather", "/experience/",
+                                      "beam", "tropical", "llama_body/white"))
+        rgb = adjust(rgb, st, tinted)
+        files["textures/" + k] = png(to_img(rgb, alpha))
+        done += 1
+    return files, done
+
+
 # =========================================================== pack styles
 
 STYLES = {
@@ -4056,6 +5293,8 @@ def build(index, out):
         mfiles, mcounts = misc_textures(tex, np.random.default_rng(seed(pack, "misc")))
         for rel, data in mfiles.items():
             files.setdefault(rel, data)
+        efiles, done_ent = entity_textures(tex, pack, STYLES[pack])
+        files.update(efiles)
         files.update(extras(pack, np.random.default_rng(seed(pack, "extras"))))
         kind, desc = DESCRIPTIONS[pack]
         path = os.path.join(out, pack.replace(" ", "-") + ".zip")
@@ -4065,7 +5304,7 @@ def build(index, out):
             z.writestr("pack.png", png(icon(kind)))
             for rel, data in sorted(files.items()):
                 z.writestr("assets/minecraft/" + rel, data)
-        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts,
+        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts, "entities": done_ent,
                         "drawn": sum(1 for r in files if r.startswith("textures/") and r.endswith(".png")),
                         "files": len(files), "bytes": os.path.getsize(path)}
         print(pack, report[pack], flush=True)
@@ -4085,12 +5324,13 @@ def coverage_md(index, report, counts, nb, ni, total):
         "`tools/make_packs.py`; nothing is copied from Mojang or another pack. Anything a pack doesn't",
         "draw stays as the game's own texture.",
         "",
-        "| Pack | All textures drawn | Blocks | Items | Particles | Paintings | Effect icons | Zip size |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Pack | All textures drawn | Blocks | Items | Mobs and entities | Particles | Paintings | Effect icons | Zip size |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for pack, r in report.items():
         o = r["other"]
         lines.append(f"| {pack} | {r['drawn']} of {total} | {r['blocks']} of {nb} | {r['items']} of {ni} | "
+                     f"{r.get('entities', 0)} of {counts.get('entity', 0)} | "
                      f"{o.get('particle', 0)} of {counts.get('particle', 0)} | {o.get('painting', 0)} of {counts.get('painting', 0)} | "
                      f"{o.get('mob_effect', 0)} of {counts.get('mob_effect', 0)} | {r['bytes'] // 1024} KB |")
     lines += [
@@ -4099,9 +5339,13 @@ def coverage_md(index, report, counts, nb, ni, total):
         "their texture (beds, candles, lanterns, signs, workstations), the packs fill exactly the parts",
         "the game's models use, read from the model files. Particles, paintings, effect icons, map",
         "icons, the sky, rain, snow, clouds and the grass and leaf colour maps are drawn too.",
-        "Not drawn yet: mobs and other entities, armour trims, menus and inventories (Dark UI only",
-        "restyles buttons, sliders, text boxes, the hotbar and menu backgrounds) and fonts. Those keep",
-        "the game's look.",
+        "Mobs and other entities (chests, boats, banners, shields, worn armour) are drawn in the same",
+        "places as the game's own: the scan keeps only which rectangles of each texture are filled, and",
+        "the drawing finds the boxes of the model from that shape, so each box gets lit faces and a",
+        "face where it has one. They are simpler than the block textures. The conduit's wind is left",
+        "as the game's own.",
+        "Not drawn yet: armour trims, menus and inventories (Dark UI only restyles buttons, sliders,",
+        "text boxes, the hotbar and menu backgrounds) and fonts. Those keep the game's look.",
         "",
         "| Folder | Textures in the game |",
         "|---|---|",
