@@ -5463,6 +5463,193 @@ def gui_textures(tex, pack, st):
     return files, done
 
 
+# =========================================================== sixth pass: armour trims
+# A trim texture is drawn only in the colours of the game's palette key, because the game
+# swaps exactly those colours for the trim material. The patterns are Ember's own, one per
+# trim name, drawn on the boxes of the armour layout that the scan read from the armour.
+
+def _tri(t):
+    return 1 - np.abs((t % 1.0) * 2 - 1)
+
+
+def trim_pattern(name, fx, fy, side):
+    """Strength 0..1 of the trim at each pixel of one face (fx, fy in 0..1)."""
+    cx, cy = fx - 0.5, fy - 0.5
+    r = np.hypot(cx, cy)
+    ang = np.arctan2(cy, cx)
+    two = np.pi * 2
+    if name == "bolt":
+        x = 0.5 + 0.28 * (_tri(fy * 2.5) * 2 - 1)
+        return (np.abs(fx - x) < 0.16).astype(float)
+    if name == "coast":
+        a = np.abs(fy - (0.3 + 0.07 * np.sin(fx * two * 2))) < 0.09
+        b = np.abs(fy - (0.7 + 0.07 * np.sin(fx * two * 2 + 1))) < 0.09
+        return (a | b).astype(float)
+    if name == "dune":
+        return ((((fx + fy) * 2.5) % 1 < 0.3) & (fy > 0.45)).astype(float)
+    if name == "eye":
+        return ((np.abs(r - 0.3) < 0.09) | (r < 0.1)).astype(float)
+    if name == "flow":
+        return (((r * 5 + ang / two) % 1) < 0.35).astype(float) * (r < 0.48)
+    if name == "host":
+        return ((fx < 0.17) | (fx > 0.83) | (fy < 0.12)).astype(float)
+    if name == "raiser":
+        return ((np.abs(((fx * 3) % 1) - 0.5) < 0.18) & (fy > 0.4)).astype(float)
+    if name == "rib":
+        return ((((fy * 4.5) % 1) < 0.38) & (np.abs(cx) < 0.32)).astype(float)
+    if name == "sentry":
+        d = np.abs(cx) + np.abs(((fy * 2.5) % 1) - 0.5)
+        return (np.abs(d - 0.3) < 0.1).astype(float)
+    if name == "shaper":
+        c1 = ((fx < 0.3) | (fx > 0.7)) & ((fy < 0.12) | (fy > 0.88))
+        c2 = ((fy < 0.3) | (fy > 0.7)) & ((fx < 0.17) | (fx > 0.83))
+        return (c1 | c2).astype(float)
+    if name == "silence":
+        d = np.hypot(cx, fy * 1.0)
+        return ((((d * 4) % 1) < 0.28) & (d < 0.95)).astype(float)
+    if name == "snout":
+        dots = (np.hypot(fx - 0.35, fy - 0.72) < 0.12) | (np.hypot(fx - 0.65, fy - 0.72) < 0.12)
+        return (dots | (np.abs(fy - 0.45) < 0.07) & (np.abs(cx) < 0.35)).astype(float)
+    if name == "spire":
+        k = (fx * 2) % 1
+        return (fy > 1 - 1.6 * (0.5 - np.abs(k - 0.5)) - 0.1).astype(float) * (fy > 0.25)
+    if name == "tide":
+        return ((((fy * 3.5 + 0.12 * np.sin(fx * two * 2)) % 1) < 0.33)).astype(float)
+    if name == "vex":
+        return ((((fy + np.abs(cx)) * 2.6) % 1) < 0.3).astype(float)
+    if name == "ward":
+        d = np.abs(((fx * 2) % 1) - 0.5) + np.abs(((fy * 2.5) % 1) - 0.5)
+        return (d < 0.28).astype(float)
+    if name == "wayfinder":
+        star = ((np.abs(cx) < 0.09) | (np.abs(cy) < 0.07)) & (r < 0.45)
+        diag = (np.abs(np.abs(cx) - np.abs(cy)) < 0.08) & (r < 0.28)
+        return (star | diag).astype(float)
+    if name == "wild":
+        x = 0.5 + 0.28 * np.sin(fy * two * 1.3)
+        leaf = (np.hypot(fx - (x + 0.2), ((fy * 3) % 1) - 0.5) < 0.14)
+        return ((np.abs(fx - x) < 0.12) | leaf).astype(float)
+    # any trim added later: a simple band
+    return (np.abs(fy - 0.5) < 0.12).astype(float)
+
+
+# Ember's own palette key (eight greys, light to dark) and material colours. The packs ship
+# the key with the trims, so the game swaps these greys for the material's colours.
+TRIM_KEY = [[240 - 30 * i] * 3 for i in range(8)]
+TRIM_MATERIALS = {"amethyst": (154, 92, 198), "copper": (184, 106, 74), "diamond": (96, 226, 206),
+                  "emerald": (24, 168, 70), "gold": (226, 180, 46), "iron": (200, 200, 204),
+                  "lapis": (60, 104, 196), "netherite": (96, 86, 94), "quartz": (230, 220, 206),
+                  "redstone": (196, 34, 20), "resin": (246, 128, 34)}
+
+
+def trim_palette(name, st):
+    dark = name.endswith("_darker")
+    base = TRIM_MATERIALS.get(name.replace("_darker", ""), (180, 180, 180))
+    if dark:
+        base = darken(base, 0.22)
+    hi, lo = lighten(base, 0.45), darken(base, 0.62)
+    row = np.array([[mix(hi, lo, i / 7) for i in range(8)]], float)
+    if st.get("sat", 1.0) != 1.0 or st.get("bright", 1.0) != 1.0:
+        g = row.mean(-1, keepdims=True)
+        row = (g + (row - g) * st.get("sat", 1.0)) * st.get("bright", 1.0)
+    return to_img(row, None)
+
+
+def keyed(level, keys, mask):
+    """Paint levels (0 bright .. 1 dark) in the key colours only."""
+    H, W = level.shape
+    idx = np.clip(np.round(level * (len(keys) - 1)), 0, len(keys) - 1).astype(int)
+    rgb = np.array(keys, float)[idx]
+    return to_img(rgb, np.where(mask, 255.0, 0.0))
+
+
+def trim_entity(name, layout, keys, A):
+    W, H = layout["w"], layout["h"]
+    m = ent_mask(layout)
+    boxes = find_boxes(m)
+    face, fx, fy, bid = face_maps(W, H, boxes)
+    s = np.zeros((H, W))
+    for f in (RIGHT, FRONT, LEFT, BACK, TOP):
+        sel = face == f
+        if sel.any():
+            s[sel] = trim_pattern(name, fx[sel], fy[sel], f)
+    on = (s > 0.5) & m & (face >= 0)
+    # shading: light top-left of each stroke, dark rim below, flat middle (A sets contrast)
+    up = np.zeros_like(on)
+    up[1:] = on[:-1]
+    down = np.zeros_like(on)
+    down[:-1] = on[1:]
+    level = np.full((H, W), 0.35)
+    level[on & ~up] = 0.35 - 0.3 * A
+    level[on & ~down] = 0.35 + 0.45 * A
+    level[(face == BACK) | (face == RIGHT) | (face == LEFT)] += 0.12
+    return keyed(np.clip(level, 0, 1), keys, on)
+
+
+TRIM_ITEMS = {"helmet_trim": ("iron_helmet", (0.62, 0.78)), "chestplate_trim": ("iron_chestplate", (0.42, 0.56)),
+              "leggings_trim": ("iron_leggings", (0.0, 0.18)), "boots_trim": ("iron_boots", (0.35, 0.5))}
+
+
+def trim_item(name, files, keys, info, A):
+    base, (a0, a1) = TRIM_ITEMS[name]
+    data = files.get("textures/item/" + base + ".png")
+    if data is None:
+        return None
+    sil = np.array(Image.open(io.BytesIO(data)).convert("RGBA"))[..., 3] > 0
+    H, W = sil.shape
+    rows = np.nonzero(sil.any(1))[0]
+    if not len(rows):
+        return None
+    top, bot = rows.min(), rows.max() + 1
+    y0 = top + int(round(a0 * (bot - top)))
+    y1 = max(y0 + max(1, H // 16), top + int(round(a1 * (bot - top))))
+    band = np.zeros_like(sil)
+    band[y0:y1] = True
+    inner = sil.copy()
+    p = np.pad(sil, 1)
+    inner &= p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+    on = band & (inner if inner[y0:y1].any() else sil)
+    yy, xx = np.mgrid[0:H, 0:W]
+    level = np.full((H, W), 0.3)
+    level[yy == y0] = 0.3 - 0.25 * A
+    level[yy == y1 - 1] = 0.3 + 0.45 * A
+    stud = on & (((xx // max(1, W // 8)) % 2) == 0) & (yy == (y0 + y1) // 2)
+    level[stud] = 0.15
+    return keyed(np.clip(level, 0, 1), keys, on)
+
+
+def trim_textures(tex, pack, st, files, palettes=None):
+    out, done = {}, 0
+    keys = TRIM_KEY
+    A = min(1.0, 0.45 + st["A"] * 0.55)
+    trims = sorted(t for t in tex if t.startswith("trims/"))
+    for k in trims:
+        name = k.split("/")[-1][:-4]
+        img = None
+        if k.startswith("trims/entity/"):
+            kind = k.split("/")[2]
+            layout = tex.get(f"entity/equipment/{kind}/iron.png")
+            if layout and "rects" in layout and (layout["w"], layout["h"]) == (tex[k]["w"], tex[k]["h"]):
+                img = trim_entity(name, layout, keys, A)
+        elif k.startswith("trims/items/") and name in TRIM_ITEMS:
+            img = trim_item(name, files, keys, tex[k], A)
+        if img is None:
+            continue
+        out["textures/" + k] = png(img)
+        done += 1
+    if done < len(trims):
+        return {}, 0  # a game trim left in the game's greys would no longer match the key
+    for k in sorted(t for t in tex if t.startswith("palettes/")):
+        if k == "palettes/trim_base.png":
+            img = to_img(np.array([TRIM_KEY], float), None)
+        elif k.startswith("palettes/trim/"):
+            img = trim_palette(k.split("/")[-1][:-4], st)
+        else:
+            continue
+        out["textures/" + k] = png(img)
+        done += 1
+    return out, done
+
+
 # =========================================================== pack styles
 
 STYLES = {
@@ -5766,6 +5953,8 @@ def build(index, out):
         files.update(efiles)
         gfiles, done_gui = gui_textures(tex, pack, STYLES[pack])
         files.update(gfiles)
+        tfiles, done_trim = trim_textures(tex, pack, STYLES[pack], files)
+        files.update(tfiles)
         files.update(extras(pack, np.random.default_rng(seed(pack, "extras"))))
         kind, desc = DESCRIPTIONS[pack]
         path = os.path.join(out, pack.replace(" ", "-") + ".zip")
@@ -5775,7 +5964,7 @@ def build(index, out):
             z.writestr("pack.png", png(icon(kind)))
             for rel, data in sorted(files.items()):
                 z.writestr("assets/minecraft/" + rel, data)
-        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts, "entities": done_ent, "gui": done_gui,
+        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts, "entities": done_ent, "gui": done_gui, "trims": done_trim,
                         "drawn": sum(1 for r in files if r.startswith("textures/") and r.endswith(".png")),
                         "files": len(files), "bytes": os.path.getsize(path)}
         print(pack, report[pack], flush=True)
@@ -5795,13 +5984,14 @@ def coverage_md(index, report, counts, nb, ni, total):
         "`tools/make_packs.py`; nothing is copied from Mojang or another pack. Anything a pack doesn't",
         "draw stays as the game's own texture.",
         "",
-        "| Pack | All textures drawn | Blocks | Items | Mobs and entities | Menus and HUD | Particles | Paintings | Effect icons | Zip size |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| Pack | All textures drawn | Blocks | Items | Mobs and entities | Menus and HUD | Armour trims | Particles | Paintings | Effect icons | Zip size |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for pack, r in report.items():
         o = r["other"]
         lines.append(f"| {pack} | {r['drawn']} of {total} | {r['blocks']} of {nb} | {r['items']} of {ni} | "
                      f"{r.get('entities', 0)} of {counts.get('entity', 0)} | {r.get('gui', 0)} of {counts.get('gui', 0)} | "
+                     f"{r.get('trims', 0)} of {counts.get('trims', 0) + counts.get('palettes', 0)} | "
                      f"{o.get('particle', 0)} of {counts.get('particle', 0)} | {o.get('painting', 0)} of {counts.get('painting', 0)} | "
                      f"{o.get('mob_effect', 0)} of {counts.get('mob_effect', 0)} | {r['bytes'] // 1024} KB |")
     lines += [
@@ -5819,7 +6009,9 @@ def coverage_md(index, report, counts, nb, ni, total):
         "the game's outline and slot positions (read by the scan as rectangles only), and buttons, tabs,",
         "hearts, bars, icons, signs and the title are Ember's own drawing. The title says EMBER, not the",
         "game's name. Animated menu sprites and the title panorama keep the game's look.",
-        "Not drawn yet: armour trims and fonts. Those keep the game's look.",
+        "Armour trims are Ember's own patterns, one per trim, with Ember's own palette key and",
+        "material colours, so the game recolours them for each trim material as usual.",
+        "Not drawn yet: fonts, which keep the game's look.",
         "",
         "| Folder | Textures in the game |",
         "|---|---|",
