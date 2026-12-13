@@ -4,8 +4,9 @@ Only metadata is kept: each texture's path, size, frame count, how much of it
 is see-through, and which parts of it the game's block models use (from the
 model files, not the pictures). No pixels are copied; the packs are drawn from
 scratch. For mob and other entity textures, whose layout lives in the game's
-code, the scan keeps the rectangles of the texture that are not empty, so the
-drawings can fill the same places.
+code, and for menus, the scan keeps the rectangles of the texture that are not
+empty, where menu backgrounds put their sunken slots and boxes, and how menu
+pieces stretch, so the drawings can fill the same places.
 Usage: python3 -I tools/scan_jar.py <version> <out.json>
 """
 import hashlib, io, json, sys, urllib.request, zipfile
@@ -24,6 +25,88 @@ client = version["downloads"]["client"]
 jar = get(client["url"])
 if hashlib.sha1(jar).hexdigest() != client["sha1"]:
     sys.exit("client jar checksum mismatch")
+
+def cover(mask):
+    """Rectangles (x0, y0, x1, y1) covering the True cells of a list of rows."""
+    h = len(mask)
+    w = len(mask[0]) if h else 0
+    rects, open_ = [], {}
+    for y in range(h + 1):
+        runs = []
+        if y < h:
+            row = mask[y]
+            x = 0
+            while x < w:
+                if row[x]:
+                    x0 = x
+                    while x < w and row[x]:
+                        x += 1
+                    runs.append((x0, x))
+                else:
+                    x += 1
+        nxt = {}
+        for r in runs:
+            nxt[r] = open_.pop(r, y)
+        for (x0, x1), y0 in open_.items():
+            rects.append([x0, y0, x1, y])
+        open_ = nxt
+    return rects
+
+
+def panel_layout(im):
+    """Where a menu background puts its sunken boxes (slots, fields) and its other
+    marks (arrows, outlines): positions only, as rectangles."""
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    px = rgba.load()
+    L = [[(0.3 * px[x, y][0] + 0.59 * px[x, y][1] + 0.11 * px[x, y][2]) if px[x, y][3] > 200 else -1
+          for x in range(w)] for y in range(h)]
+    hist = {}
+    for row in L:
+        for v in row:
+            if v >= 0:
+                hist[int(v) // 8] = hist.get(int(v) // 8, 0) + 1
+    base = (max(hist, key=hist.get) * 8 + 4) if hist else 128
+    insets = []
+    inside = [[False] * w for _ in range(h)]
+    for y in range(1, h - 2):
+        for x in range(1, w - 2):
+            v = L[y][x]
+            if v < 0 or inside[y][x] or L[y + 1][x + 1] < v + 25:
+                continue
+            if abs(L[y][x - 1] - v) <= 10 or abs(L[y - 1][x] - v) <= 10:
+                continue
+            rw = 0
+            while x + rw < w and L[y][x + rw] >= 0 and abs(L[y][x + rw] - v) <= 10:
+                rw += 1
+            rh = 0
+            while y + rh < h and L[y + rh][x] >= 0 and abs(L[y + rh][x] - v) <= 10:
+                rh += 1
+            if rw < 6 or rh < 6 or y + rh >= h or x + rw >= w:
+                continue
+            inner = [L[j][i] for j in range(y + 1, y + rh) for i in range(x + 1, x + rw)]
+            if not inner or min(inner) < 0:
+                continue
+            im_ = sum(inner) / len(inner)
+            bot = [L[y + rh - 1 + 1][i] for i in range(x + 1, x + rw)]
+            rgt = [L[j][x + rw] for j in range(y + 1, y + rh)]
+            if min(bot + rgt) < 0 or sum(bot) / len(bot) < im_ + 15 or sum(rgt) / len(rgt) < im_ + 15:
+                continue
+            insets.append([x, y, rw + 1, rh + 1])
+            for j in range(y, y + rh + 1):
+                for i in range(x, x + rw + 1):
+                    inside[j][i] = True
+    # the panel's own bevelled rim: within 4 pixels of an empty pixel
+    import numpy as np
+    empty = np.pad(np.array(L) < 0, 4, constant_values=True)
+    rim = np.zeros((h, w), bool)
+    for j in range(9):
+        for i in range(9):
+            rim |= empty[j:j + h, i:i + w]
+    marks = [[L[y][x] >= 0 and not inside[y][x] and not rim[y][x] and abs(L[y][x] - base) > 25
+              for x in range(w)] for y in range(h)]
+    return insets, cover(marks)
+
 
 def shape(im):
     """Rectangles (x0, y0, x1, y1) covering the non-empty pixels, and the share
@@ -78,8 +161,14 @@ with zipfile.ZipFile(io.BytesIO(jar)) as z:
             hist = a.histogram()
             clear = hist[0] / float(w * h)
         index[rel] = {"w": w, "h": h, "frames": frames, "clear": round(clear, 3)}
-        if rel.startswith("entity/") and w <= 512 and h <= 512:
+        if rel.startswith(("entity/", "gui/")) and w <= 512 and h <= 512:
             index[rel]["rects"], index[rel]["soft"] = shape(im)
+        if n + ".mcmeta" in names:
+            meta = json.loads(z.read(n + ".mcmeta"))
+            if "gui" in meta:
+                index[rel]["gui"] = meta["gui"]
+        if rel.startswith("gui/") and w >= 128 and h >= 128 and w <= 512 and not rel.startswith("gui/title/"):
+            index[rel]["insets"], index[rel]["marks"] = panel_layout(im)
 
 # Which rectangles of each texture the block and item models use (0-16 units),
 # so a drawing can fill exactly the parts that show in game.
