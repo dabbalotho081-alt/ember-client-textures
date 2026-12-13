@@ -1647,6 +1647,1737 @@ def classify(n):
     return stone_like(n)
 
 
+# =========================================================== second pass: model-shaped and special blocks
+#
+# These blocks show only parts of their texture in game. scan_jar.py records which
+# rectangles the game's model files use (numbers from the model JSON, no pixels), so a
+# drawing here paints its own material and keeps exactly those rectangles visible.
+
+def uvm(info, R):
+    """Alpha mask (0 or 255) of the rectangles the block models use, or None."""
+    rects = info.get("uv") if info else None
+    if not rects:
+        return None
+    m = np.zeros((R, R))
+    k = R / 16.0
+    for u0, v0, u1, v1 in rects:
+        x0, y0 = int(math.floor(u0 * k)), int(math.floor(v0 * k))
+        x1, y1 = int(math.ceil(u1 * k)), int(math.ceil(v1 * k))
+        m[max(0, y0):min(R, max(y1, y0 + 1)), max(0, x0):min(R, max(x1, x0 + 1))] = 255.0
+    return m
+
+
+def rows(R, a, b):
+    """Boolean mask of rows a..b in 0-16 units."""
+    yy = np.arange(R)[:, None] * 16.0 / R + np.zeros((1, R))
+    return (yy >= a) & (yy < b)
+
+
+def cols(R, a, b):
+    xx = np.arange(R)[None, :] * 16.0 / R + np.zeros((R, 1))
+    return (xx >= a) & (xx < b)
+
+
+def put(rgb, m, layer):
+    out = rgb.copy()
+    out[m] = layer[m]
+    return out
+
+
+def wood_of(n):
+    for w in sorted(WOODS, key=len, reverse=True):
+        if n.startswith(w + "_") or n == w:
+            return WOODS[w]
+    return WOODS["oak"]
+
+
+def dye_of(n):
+    for d in sorted(DYES, key=len, reverse=True):
+        if n.startswith(d + "_"):
+            return d, DYES[d]
+    return None, None
+
+
+IRON = (178, 180, 184)
+DARK_IRON = (62, 62, 68)
+GOLD = (236, 196, 64)
+REDSTONE = (200, 20, 14)
+COPPER_STAGES = {"": (196, 108, 80), "exposed_": (168, 126, 104), "weathered_": (108, 150, 116),
+                 "oxidized_": (80, 168, 140)}
+
+
+def copper_of(n):
+    for p in ("exposed_", "weathered_", "oxidized_"):
+        if n.startswith(p):
+            return COPPER_STAGES[p]
+    return COPPER_STAGES[""]
+
+
+def glyph(rgb, R, ch, c, x0=4, y0=4, scale=1):
+    """Draws a small 3x5 letter (8 units tall on a 16 face) for tech blocks."""
+    font = {"S": ["111", "100", "111", "001", "111"], "C": ["111", "100", "100", "100", "111"],
+            "L": ["100", "100", "100", "100", "111"], "D": ["110", "101", "101", "101", "110"],
+            "T": ["111", "010", "010", "010", "010"], "J": ["001", "001", "001", "101", "111"],
+            "X": ["101", "101", "010", "101", "101"], "+": ["000", "010", "111", "010", "000"],
+            "?": ["111", "001", "011", "000", "010"], "!": ["010", "010", "010", "000", "010"],
+            "O": ["111", "101", "101", "101", "111"], "A": ["010", "101", "111", "101", "101"]}
+    pat = font.get(ch, font["?"])
+    k = R / 16.0 * scale * 1.6
+    out = rgb.copy()
+    for j, row in enumerate(pat):
+        for i, bit in enumerate(row):
+            if bit == "1":
+                ya, xa = int((y0 + j * 1.6 * scale) * R / 16), int((x0 + i * 1.6 * scale) * R / 16)
+                out[ya:ya + max(1, int(k)), xa:xa + max(1, int(k))] = c
+    return out
+
+
+def arrow_up(rgb, R, c):
+    out = rgb.copy()
+    for y in range(4, 13):
+        w = 4 - min(4, y - 4) if y < 8 else 1
+        for x in range(8 - w, 8 + w):
+            ys, xs = int(y * R / 16), int(x * R / 16)
+            out[ys:ys + max(1, R // 16), xs:xs + max(1, R // 16)] = c
+    return out
+
+
+def tech_face(R, rng, A, base, accent, kind):
+    rgb = p_metal(R, rng, base, A * 0.8)
+    rgb = border(rgb, R, darken(base, 0.45), max(1, R // 8))
+    inner = rows(R, 2, 14) & cols(R, 2, 14)
+    rgb = put(rgb, inner, shade(darken(base, 0.18), nz(R, rng) * 0.08 * A))
+    if kind == "front":
+        rgb = glyph(rgb, R, "+", accent, 5.6, 4)
+    elif kind == "back":
+        rgb = glyph(rgb, R, "O", accent, 5.6, 4)
+    elif kind == "conditional":
+        rgb = arrow_up(rgb, R, lighten(accent, 0.2))
+    else:
+        rgb = arrow_up(rgb, R, accent)
+    return rgb
+
+
+def destroy_stage(R, rng, k):
+    """Crack overlay: neutral grey (the game multiplies it in) with darker cracks."""
+    rgb = fill(R, (128, 128, 128))
+    n = 2 + k * 2
+    for i in range(n):
+        x, y = rng.random() * R, rng.random() * R
+        ang = rng.random() * math.tau
+        for _ in range(int(R * (0.25 + 0.06 * k))):
+            xi, yi = int(x) % R, int(y) % R
+            rgb[yi, xi] = (60, 60, 60)
+            ang += (rng.random() - 0.5) * 0.9
+            x += math.cos(ang)
+            y += math.sin(ang)
+    return rgb
+
+
+def bed_face(n, R, rng, A, info):
+    d, wool = dye_of(n)
+    wood = WOODS["oak"][0]
+    blanket = p_wool(R, rng, wool, A)
+    frame = p_planks(R, rng, wood, A * 0.8)
+    pillow = p_wool(R, rng, (236, 236, 232), A)
+    if n.endswith("_up"):
+        rgb = blanket
+        if "_head_" in n:
+            rgb = put(rgb, rows(R, 1, 7) & cols(R, 2, 14), pillow)
+            rgb = put(rgb, rows(R, 0, 1), shade(darken(wool, 0.2), nz(R, rng) * 0.05))
+        return bevel(rgb, R, 0.08, 0.12), None
+    # sides: blanket over the top part of the band, wooden frame under it, legs below
+    rgb = put(frame, rows(R, 0, 10), blanket)
+    if "_head_" in n:
+        rgb = put(rgb, rows(R, 7, 10) & cols(R, 11, 16), pillow)
+    rgb = put(rgb, rows(R, 13, 16), shade(darken(wood, 0.25), nz(R, rng) * 0.08 * A))
+    return rgb, uvm(info, R)
+
+
+def candle(n, R, rng, A, info):
+    d, wax = dye_of(n)
+    wax = wax or (230, 214, 168)
+    rgb = shade(wax, nz(R, rng) * 0.06 * A + 0.0)
+    lit = n.endswith("_lit")
+    wick = rows(R, 0, 8)
+    rgb = put(rgb, wick, fill(R, (255, 214, 120) if lit else (40, 36, 34)))
+    rgb = put(rgb, rows(R, 8, 9), fill(R, lighten(wax, 0.25)))
+    return rgb, uvm(info, R)
+
+
+def lantern(n, R, rng, A, info):
+    if n.startswith("soul"):
+        glow, frame = (130, 230, 236), DARK_IRON
+    elif "copper" in n:
+        glow, frame = (255, 206, 120), copper_of(n)
+    else:
+        glow, frame = (255, 206, 110), DARK_IRON
+    rgb = p_metal(R, rng, frame, A)
+    pane = rows(R, 3, 8) & cols(R, 1, 5) | rows(R, 10, 14) & cols(R, 1, 5)
+    rgb = put(rgb, pane, shade(glow, nz(R, rng) * 0.12 * A))
+    return rgb, uvm(info, R)
+
+
+def wood_model(n, R, rng, A, info, dark=0.0):
+    planks, bark, heart = wood_of(n)
+    rgb = p_planks(R, rng, darken(planks, dark), A)
+    return rgb, uvm(info, R)
+
+
+def shelf(n, R, rng, A, info):
+    planks, bark, heart = wood_of(n)
+    rgb = p_planks(R, rng, planks, A)
+    rgb = put(rgb, rows(R, 8, 16), shade(darken(planks, 0.35), nz(R, rng) * 0.08 * A))
+    return rgb, uvm(info, R)
+
+
+def rail(n, R, rng, A):
+    img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = R / 16.0
+    tie = (118, 86, 52, 255)
+    steel = (150, 150, 156, 255) if not n.startswith(("powered", "golden")) else (226, 190, 70, 255)
+    if n == "rail_corner":
+        for y in (2, 6, 10, 14):
+            d.rectangle([2 * s, y * s, 14 * s - 1, (y + 2) * s - 1], fill=tie)
+        for r0 in (3, 12):
+            d.arc([(16 - r0) * s, (16 - r0) * s, (16 + r0) * s, (16 + r0) * s], 180, 270, fill=steel, width=max(1, int(s)))
+    else:
+        for y in (1, 5, 9, 13):
+            d.rectangle([1 * s, y * s, 15 * s - 1, (y + 2) * s - 1], fill=tie)
+        for x in (2, 13):
+            d.rectangle([x * s, 0, (x + 1) * s - 1, R - 1], fill=steel)
+        if n.startswith(("powered", "activator", "detector")):
+            on = n.endswith("_on")
+            red = (255, 40, 30, 255) if on else (120, 20, 16, 255)
+            if n.startswith("detector"):
+                d.rectangle([5 * s, 5 * s, 11 * s - 1, 11 * s - 1], fill=(120, 116, 112, 255))
+                d.rectangle([7 * s, 7 * s, 9 * s - 1, 9 * s - 1], fill=red)
+            else:
+                d.rectangle([7 * s, 0, 9 * s - 1, R - 1], fill=red)
+    a = np.array(img, float)
+    rgb = a[..., :3] * (1 + nz(R, rng) * 0.06 * A)[..., None]
+    return rgb, a[..., 3]
+
+
+def torch_like(n, R, rng, A, info):
+    stick = (112, 82, 50)
+    if n.startswith("soul"):
+        head = (120, 220, 236)
+    elif n.startswith("redstone_torch"):
+        head = (255, 50, 30) if not n.endswith("_off") else (110, 30, 24)
+    elif n.startswith("copper_torch"):
+        head = (140, 230, 140)
+    else:
+        head = (255, 210, 90)
+    rgb = shade(stick, nz(R, rng) * 0.08 * A)
+    rgb = put(rgb, rows(R, 0, 8.5), shade(head, nz(R, rng) * 0.1 * A))
+    m = uvm(info, R)
+    if m is None:
+        m = np.where(cols(R, 7, 9) & rows(R, 6, 16), 255.0, 0.0)
+    return rgb, m
+
+
+def rod(n, R, rng, A, info, c):
+    rgb = p_metal(R, rng, c, A)
+    if n.endswith("_on"):
+        rgb = rgb * 1.25
+    return rgb, uvm(info, R)
+
+
+def bars(n, R, rng, A, c, chain=False):
+    a = np.zeros((R, R))
+    rgb = p_metal(R, rng, c, A)
+    s = R / 16.0
+    if chain:
+        for y in range(0, 16, 4):
+            a[int(y * s):int((y + 3) * s), int(6.5 * s):int(9.5 * s)] = 255
+            a[int((y + 1) * s):int((y + 2) * s), int(7.5 * s):int(8.5 * s)] = 0
+        return rgb, a
+    for x in (1, 5, 9, 13):
+        a[:, int(x * s):int((x + 2) * s)] = 255
+    a[:int(s), :] = 255
+    a[R - int(s):, :] = 255
+    return bevel(rgb, R, 0.1, 0.2), a
+
+
+def fire_anim(n, R, rng, soul):
+    frames = 32
+    size = 16
+    tall = fbm(size, 4, 4, rng)
+    out = []
+    yy = np.arange(size)[:, None] / size
+    lo, hi = ((40, 120, 200), (150, 240, 255)) if soul else ((200, 40, 10), (255, 230, 120))
+    for f in range(frames):
+        v = np.roll(tall, -(f * size) // frames, axis=0)
+        heat = v * 0.9 + yy * 0.6
+        alpha = np.where(heat > 0.66, 255, 0)
+        rgb = colorize(np.clip((heat - 0.55) * 1.8, 0, 1), lo, hi)
+        out.append(rgba(rgb, alpha))
+    return {n + ".png": png(strip(out)), n + ".png.mcmeta": anim_meta(1, False)}
+
+
+def table_face(n, R, rng, A, info, top_c, side_c, mark=None, mark_c=None):
+    face = n.rsplit("_", 1)[-1]
+    if face in ("top",):
+        rgb = p_planks(R, rng, top_c, A)
+    elif face == "bottom":
+        rgb = p_planks(R, rng, darken(side_c, 0.2), A)
+    else:
+        rgb = p_planks(R, rng, side_c, A)
+        rgb = put(rgb, rows(R, 0, 3), shade(top_c, nz(R, rng) * 0.08 * A))
+    rgb = bevel(rgb, R, 0.06, 0.14)
+    if mark is not None:
+        rgb = put(rgb, mark(R), fill(R, mark_c))
+    return rgb, uvm(info, R)
+
+
+def box(R, a, b, c, d):
+    return rows(R, b, d) & cols(R, a, c)
+
+
+def ring_mask(R, r0, r1, cx=8, cy=8):
+    yy, xx = np.mgrid[0:R, 0:R] * 16.0 / R
+    d = np.sqrt((xx - cx + 0.5) ** 2 + (yy - cy + 0.5) ** 2)
+    return (d >= r0) & (d < r1)
+
+
+def stone_model(R, rng, A, info, c):
+    return p_rough(R, rng, c, A), uvm(info, R)
+
+
+def egg(R, rng, A, base, spots, crack):
+    rgb = shade(base, nz(R, rng) * 0.08 * A)
+    m = blobs(R, rng, 8, R / 10)
+    rgb[m] = shade(spots, nz(R, rng) * 0.06)[m]
+    for _ in range(crack):
+        rgb = cracks(rgb, R, rng)
+    return rgb
+
+
+def coral_plant(n, R, rng, A, info):
+    dead = n.startswith("dead_")
+    core = n.replace("dead_", "").replace("_coral_fan", "").replace("_coral", "")
+    col = {"tube": (52, 84, 210), "brain": (206, 90, 160), "bubble": (160, 40, 168),
+           "fire": (200, 40, 50), "horn": (220, 200, 64)}.get(core, (200, 120, 120))
+    if dead:
+        col = CORAL_DEAD
+    img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = R / 16.0
+    c = tuple(int(v) for v in col) + (255,)
+    if n.endswith("_fan"):
+        for ang in range(200, 341, 20):
+            a = math.radians(ang)
+            d.line([8 * s, 15 * s, (8 + 7 * math.cos(a)) * s, (15 + 7 * math.sin(a)) * s], fill=c, width=max(1, int(s)))
+    else:
+        for x in (4, 8, 12):
+            d.line([x * s, 16 * s, x * s, (4 + rng.random() * 4) * s], fill=c, width=max(1, int(1.5 * s)))
+            d.line([x * s, 10 * s, (x - 2) * s, 6 * s], fill=c, width=max(1, int(s)))
+            d.line([x * s, 9 * s, (x + 2) * s, 5 * s], fill=c, width=max(1, int(s)))
+    a = np.array(img, float)
+    return a[..., :3] * (1 + nz(R, rng) * 0.08 * A)[..., None], a[..., 3]
+
+
+def strands(R, rng, A, col, n=4, hang=False, leaves=None, berries=None):
+    img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = R / 16.0
+    c = tuple(int(v) for v in col) + (255,)
+    for i in range(n):
+        x = 2 + i * (12.0 / max(1, n - 1)) + (rng.random() - 0.5)
+        pts = [(x * s, 0 if hang else R)]
+        y = 0
+        while y < 16:
+            y += 3
+            x += (rng.random() - 0.5) * 2
+            pts.append((x * s, (y if hang else 16 - y) * s))
+        d.line(pts, fill=c, width=max(1, int(s)))
+        for (px, py) in pts[1:]:
+            if leaves and rng.random() < 0.7:
+                d.ellipse([px - 1.5 * s, py - 1 * s, px + 1.5 * s, py + 1 * s], fill=tuple(int(v) for v in leaves) + (255,))
+            if berries and rng.random() < 0.4:
+                d.ellipse([px - 1 * s, py - 1 * s, px + 1 * s, py + 1 * s], fill=tuple(int(v) for v in berries) + (255,))
+    a = np.array(img, float)
+    return a[..., :3] * (1 + nz(R, rng) * 0.06 * A)[..., None], a[..., 3]
+
+
+def spike(n, R, rng, A, info, col):
+    img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = R / 16.0
+    c = tuple(int(v) for v in col) + (255,)
+    part = n.rsplit("_", 1)[-1] if not n.endswith("tip_merge") else "merge"
+    down = "_down_" in n
+    w = {"base": 6, "frustum": 5, "middle": 4, "tip": 2.5, "merge": 3, "side": 4, "top": 5}.get(part, 4)
+    tipped = part in ("tip", "merge")
+    pts = [((8 - w) * s, 0), ((8 + w) * s, 0)]
+    pts += [(8 * s, R)] if tipped else [((8 + w * 0.8) * s, R), ((8 - w * 0.8) * s, R)]
+    d.polygon(pts, fill=c)
+    img2 = img.transpose(Image.FLIP_TOP_BOTTOM) if not down else img
+    a = np.array(img2, float)
+    return a[..., :3] * (1 + nz(R, rng) * 0.1 * A)[..., None], a[..., 3]
+
+
+def crystal(n, R, rng, A, col, size):
+    img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    s = R / 16.0
+    for (x, h, w) in ((8, size, 2.2), (5, size * 0.7, 1.6), (11, size * 0.75, 1.6)):
+        c = tuple(int(v) for v in lighten(col, rng.random() * 0.25)) + (255,)
+        d.polygon([((x - w) * s, R), ((x + w) * s, R), ((x + w * 0.6) * s, (16 - h + 1.5) * s),
+                   (x * s, (16 - h) * s), ((x - w * 0.6) * s, (16 - h + 1.5) * s)], fill=c)
+    a = np.array(img, float)
+    return a[..., :3], a[..., 3]
+
+
+def classify2(n, info):
+    """Second-pass drawings; returns maker(R, rng, st) -> (rgb, alpha), or None."""
+    A = None  # set per call through st
+
+    def mk(f):
+        return lambda R, rng, st: f(R, rng, st["A"])
+
+    if n.startswith(("destroy_stage_", "destroy_oit_stage_")):
+        k = int(n.rsplit("_", 1)[1])
+        return lambda R, rng, st: (destroy_stage(R, rng, k), None)
+    for pre, base, acc in (("repeating_command_block", (96, 70, 150), (220, 200, 255)),
+                           ("chain_command_block", (70, 130, 110), (200, 255, 230)),
+                           ("command_block", (170, 120, 80), (255, 230, 190))):
+        if n.startswith(pre + "_"):
+            kind = n[len(pre) + 1:]
+            return mk(lambda R, rng, A, b=base, a=acc, k=kind: (tech_face(R, rng, A, b, a, k), None))
+    tech = {"structure_block": "S", "structure_block_corner": "C", "structure_block_data": "D",
+            "structure_block_load": "L", "structure_block_save": "S", "jigsaw_bottom": "J",
+            "jigsaw_lock": "J", "jigsaw_side": "J", "jigsaw_top": "J", "test_block_accept": "A",
+            "test_block_fail": "X", "test_block_log": "L", "test_block_start": "!", "test_instance_block": "T",
+            "debug": "?", "debug2": "?"}
+    if n in tech:
+        ch = tech[n]
+        base = (74, 58, 84) if not n.startswith("test") else (58, 74, 84)
+        return mk(lambda R, rng, A: (glyph(border(p_metal(R, rng, base, A * 0.6), R, (36, 28, 42), max(1, R // 8)),
+                                           R, ch, (230, 220, 240), 5.6, 4), None))
+    if n in ("bed_down", "bed_head_north"):
+        return mk(lambda R, rng, A: (p_planks(R, rng, WOODS["oak"][0], A), uvm(info, R)))
+    if "_bed_" in n and dye_of(n)[0]:
+        return mk(lambda R, rng, A: bed_face(n, R, rng, A, info))
+    if (n.endswith("_candle") or n.endswith("_candle_lit") or n in ("candle", "candle_lit")):
+        return mk(lambda R, rng, A: candle(n, R, rng, A, info))
+    if n.endswith("lantern"):
+        return mk(lambda R, rng, A: lantern(n, R, rng, A, info))
+    if n.endswith("_hanging_sign") or n.endswith("_sign"):
+        return mk(lambda R, rng, A: wood_model(n, R, rng, A, info))
+    if n.endswith("_shelf"):
+        return mk(lambda R, rng, A: shelf(n, R, rng, A, info))
+    if n.endswith("_fence_particle") or n.endswith("_fence_gate_particle") or n in ("bamboo_fence", "bamboo_fence_gate"):
+        return mk(lambda R, rng, A: (p_planks(R, rng, WOODS["bamboo"][0], A), uvm(info, R)))
+    if n in ("rail", "rail_corner") or n.startswith(("powered_rail", "activator_rail", "detector_rail")):
+        return mk(lambda R, rng, A: rail(n, R, rng, A))
+    if n in ("torch", "soul_torch", "copper_torch", "redstone_torch", "redstone_torch_off"):
+        return mk(lambda R, rng, A: torch_like(n, R, rng, A, info))
+    if n == "lever":
+        return mk(lambda R, rng, A: (shade((112, 82, 50), nz(R, rng) * 0.08 * A), uvm(info, R)))
+    if n == "end_rod":
+        return mk(lambda R, rng, A: (put(fill(R, (246, 240, 230)), cols(R, 0, 2) | rows(R, 0, 2) & cols(R, 2, 6),
+                                         fill(R, (200, 180, 170))), uvm(info, R)))
+    if n.endswith("lightning_rod") or n.endswith("lightning_rod_on"):
+        return mk(lambda R, rng, A: rod(n, R, rng, A, info, copper_of(n)))
+    if n.endswith("_bars"):
+        c = IRON if n.startswith("iron") else copper_of(n)
+        return mk(lambda R, rng, A: bars(n, R, rng, A, c))
+    if n.endswith("_chain"):
+        c = DARK_IRON if n.startswith("iron") else copper_of(n)
+        return mk(lambda R, rng, A: bars(n, R, rng, A, c, chain=True))
+    if n in ("fire_0", "fire_1", "soul_fire_0", "soul_fire_1", "campfire_fire", "soul_campfire_fire"):
+        return ("anim", n.startswith("soul"))
+    if n in ("campfire_log", "campfire_log_lit", "soul_campfire_log_lit"):
+        def f(R, rng, A):
+            planks, bark, heart = WOODS["oak"]
+            rgb = p_bark(R, rng, bark, darken(bark, 0.35), A)
+            if n.endswith("_lit"):
+                glow = (255, 140, 40) if not n.startswith("soul") else (90, 220, 236)
+                m = blobs(R, rng, 6, R / 9)
+                rgb[m] = shade(glow, nz(R, rng) * 0.15)[m]
+            return rgb, uvm(info, R)
+        return mk(f)
+    tables = {
+        "cartography_table": ((190, 170, 140), (112, 82, 50)), "fletching_table": ((214, 200, 150), (164, 132, 80)),
+        "smithing_table": ((58, 58, 66), (90, 64, 44)), "loom": ((200, 184, 150), (150, 112, 70)),
+        "lectern": ((164, 132, 80), (112, 82, 50)), "enchanting_table": ((140, 30, 40), (40, 30, 50)),
+    }
+    for t, (top_c, side_c) in tables.items():
+        if n.startswith(t + "_"):
+            mark = None
+            if t == "cartography_table":
+                mark = lambda R: box(R, 4, 4, 12, 12) & ~box(R, 5, 5, 11, 11)
+            if t == "enchanting_table":
+                mark = lambda R: box(R, 3, 3, 13, 5)
+            return mk(lambda R, rng, A, a=top_c, b=side_c, m=mark: table_face(n, R, rng, A, info, a, b, m, (40, 160, 160)))
+    if n.startswith(("bee_nest_", "beehive_")):
+        def f(R, rng, A):
+            nest = n.startswith("bee_nest")
+            c = (210, 170, 70) if nest else (190, 150, 90)
+            rgb = p_planks(R, rng, c, A) if not nest else p_grain(R, rng, c, A * 1.3)
+            if "front" in n:
+                rgb = put(rgb, box(R, 6, 9, 10, 12), fill(R, (40, 30, 20)))
+                if n.endswith("_honey"):
+                    rgb = put(rgb, rows(R, 12, 15) & cols(R, 4, 12), fill(R, (250, 180, 40)))
+            return bevel(rgb, R, 0.06, 0.14), None
+        return mk(f)
+    if n.startswith("composter_"):
+        def f(R, rng, A):
+            planks = WOODS["oak"][0]
+            if n in ("composter_compost", "composter_ready"):
+                c = (90, 120, 40) if n == "composter_compost" else (230, 220, 200)
+                return p_grain(R, rng, c, A * 1.3), None
+            return p_planks(R, rng, planks, A), uvm(info, R)
+        return mk(f)
+    if n in ("cauldron_top", "cauldron_bottom", "hopper_top"):
+        return mk(lambda R, rng, A: (bevel(p_metal(R, rng, (70, 70, 76), A), R, 0.1, 0.2), uvm(info, R)))
+    if n.startswith("brewing_stand"):
+        return mk(lambda R, rng, A: (p_rough(R, rng, (110, 106, 102), A) if n.endswith("base")
+                                     else shade((200, 160, 60), nz(R, rng) * 0.1 * A), uvm(info, R)))
+    if n.startswith("crafter_"):
+        def f(R, rng, A):
+            rgb = p_metal(R, rng, (94, 94, 100), A)
+            rgb = border(rgb, R, (60, 60, 66), max(1, R // 8))
+            face = n.split("_")[1]
+            busy = n.endswith(("_crafting", "_triggered"))
+            if face == "north":
+                rgb = put(rgb, box(R, 4, 4, 12, 12), fill(R, (40, 40, 44)))
+                rgb = put(rgb, box(R, 6, 6, 10, 10), fill(R, (240, 120, 40) if busy else (120, 70, 40)))
+            elif face in ("east", "west", "south"):
+                rgb = put(rgb, box(R, 5, 6, 11, 10), fill(R, (200, 60, 40) if busy else (90, 50, 40)))
+            elif face == "top":
+                rgb = put(rgb, box(R, 3, 3, 13, 13), p_planks(R, rng, WOODS["oak"][0], A))
+            return rgb, None
+        return mk(f)
+    if n.startswith("daylight_detector"):
+        def f(R, rng, A):
+            if n.endswith("side"):
+                return p_planks(R, rng, WOODS["oak"][0], A), uvm(info, R)
+            inv = "inverted" in n
+            rgb = p_glass(R, rng, (60, 90, 140) if inv else (230, 220, 160), 255, 255)[0]
+            rgb = border(rgb, R, (110, 84, 52), max(1, R // 8))
+            return rgb, None
+        return mk(f)
+    if n.startswith("respawn_anchor"):
+        def f(R, rng, A):
+            rgb = p_rough(R, rng, (30, 20, 44), A * 1.2)
+            m = blobs(R, rng, 5, R / 12)
+            rgb[m] = shade((120, 30, 210), nz(R, rng) * 0.1)[m]
+            if "side" in n:
+                k = int(n[-1])
+                rgb = put(rgb, rows(R, 0, 4) & cols(R, 2, 2 + 3 * k), fill(R, (255, 150, 40)))
+            if n == "respawn_anchor_top":
+                rgb = put(rgb, box(R, 3, 3, 13, 13), shade((140, 40, 230), nz(R, rng) * 0.2))
+            return rgb, None
+        return mk(f)
+    if n.startswith("end_portal_frame"):
+        def f(R, rng, A):
+            base = (210, 214, 160)
+            if n.endswith("eye"):
+                rgb = shade((40, 110, 90), nz(R, rng) * 0.2)
+                rgb = put(rgb, box(R, 6, 6, 10, 10), fill(R, (10, 20, 20)))
+                return rgb, uvm(info, R)
+            rgb = p_rough(R, rng, base, A)
+            if n.endswith("top"):
+                rgb = put(rgb, box(R, 4, 4, 12, 12), shade((40, 90, 80), nz(R, rng) * 0.1))
+            else:
+                rgb = put(rgb, rows(R, 0, 3), shade((40, 90, 80), nz(R, rng) * 0.1))
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n in ("spawner", "trial_spawner_bottom") or n.startswith("trial_spawner"):
+        def f(R, rng, A):
+            ominous = "ominous" in n
+            c = (40, 44, 52) if not ominous else (40, 50, 70)
+            rgb = p_metal(R, rng, c, A)
+            a = np.zeros((R, R))
+            s = R / 16.0
+            for x in (0, 5, 10, 14):
+                a[:, int(x * s):int((x + 2) * s)] = 255
+            for y in (0, 5, 10, 14):
+                a[int(y * s):int((y + 2) * s), :] = 255
+            if n.startswith("trial_spawner") and ("active" in n or "ejecting" in n):
+                glow = (255, 160, 40) if not ominous else (80, 200, 255)
+                rgb = put(rgb, box(R, 6, 6, 10, 10), fill(R, glow))
+                a[int(6 * s):int(10 * s), int(6 * s):int(10 * s)] = 255
+            if n.endswith("bottom"):
+                a[:] = 255
+            return rgb, a
+        return mk(f)
+    if n.startswith("vault_"):
+        def f(R, rng, A):
+            ominous = "ominous" in n
+            c = (60, 64, 72) if not ominous else (50, 60, 80)
+            rgb = border(p_metal(R, rng, c, A), R, darken(c, 0.4), max(1, R // 8))
+            if "front" in n:
+                on = n.split("_")[2] in ("on", "ejecting")
+                glow = ((255, 170, 60) if not ominous else (90, 200, 255)) if on else (40, 40, 46)
+                rgb = put(rgb, box(R, 4, 4, 12, 12), fill(R, glow))
+                rgb = put(rgb, box(R, 6, 6, 10, 10), fill(R, darken(glow, 0.4)))
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n.startswith("creaking_heart"):
+        def f(R, rng, A):
+            rgb = p_bark(R, rng, (90, 82, 80), (50, 46, 44), A)
+            if "awake" in n:
+                rgb = put(rgb, box(R, 6, 4, 10, 12), shade((255, 140, 30), nz(R, rng) * 0.2))
+            elif "dormant" in n:
+                rgb = put(rgb, box(R, 6, 4, 10, 12), shade((120, 90, 60), nz(R, rng) * 0.2))
+            return rgb, None
+        return mk(f)
+    if n.startswith("sniffer_egg"):
+        k = 0 if "not_cracked" in n else (1 if "slightly" in n else 3)
+        return mk(lambda R, rng, A: (egg(R, rng, A, (156, 60, 50), (80, 140, 110), k), uvm(info, R)))
+    if n.startswith("turtle_egg"):
+        k = 0 if n == "turtle_egg" else (1 if "slightly" in n else 3)
+        return mk(lambda R, rng, A: (egg(R, rng, A, (232, 228, 200), (120, 170, 90), k), uvm(info, R)))
+    if n.startswith("dried_ghast_hydration_"):
+        k = int(n.split("_")[3])
+        c = mix((150, 140, 136), (236, 236, 240), k / 3)
+        return mk(lambda R, rng, A: (p_grain(R, rng, c, A * 1.2), uvm(info, R)))
+    if n == "heavy_core":
+        return mk(lambda R, rng, A: (bevel(p_metal(R, rng, (70, 74, 84), A), R, 0.12, 0.25), uvm(info, R)))
+    if n.startswith("chiseled_bookshelf"):
+        def f(R, rng, A):
+            planks = WOODS["oak"][0]
+            rgb = p_planks(R, rng, planks, A)
+            if n.endswith(("empty", "occupied")):
+                for (x, y) in ((1, 1), (6, 1), (11, 1), (1, 9), (6, 9), (11, 9)):
+                    rgb = put(rgb, box(R, x, y, x + 4, y + 6), fill(R, (50, 36, 24)))
+                    if n.endswith("occupied"):
+                        for i, c in enumerate(((150, 40, 40), (40, 80, 150), (60, 120, 50), (180, 140, 60))):
+                            rgb = put(rgb, box(R, x + i, y, x + i + 1, y + 6), fill(R, c))
+            return bevel(rgb, R, 0.05, 0.15), None
+        return mk(f)
+    if n.startswith("cake_"):
+        def f(R, rng, A):
+            sponge = (220, 180, 120)
+            icing = (246, 242, 236)
+            if n in ("cake_top",):
+                rgb = shade(icing, nz(R, rng) * 0.04)
+                m = blobs(R, rng, 5, R / 16)
+                rgb[m] = (200, 30, 40)
+                return rgb, uvm(info, R)
+            if n == "cake_bottom":
+                return p_grain(R, rng, sponge, A), uvm(info, R)
+            rgb = p_grain(R, rng, sponge, A)
+            rgb = put(rgb, rows(R, 0, 11), shade(icing, nz(R, rng) * 0.04))
+            if n == "cake_inner":
+                rgb = put(rgb, rows(R, 11, 12), fill(R, (200, 40, 50)))
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n.startswith("cactus_"):
+        def f(R, rng, A):
+            c = (70, 130, 50)
+            if n == "cactus_flower":
+                return plant(R, rng, "flower", (240, 130, 170), ((250, 220, 120), "puff"))
+            rgb = p_grain(R, rng, c, A)
+            for x in (2, 6, 10, 14):
+                rgb = put(rgb, cols(R, x, x + 0.5), fill(R, darken(c, 0.3)))
+            if n == "cactus_side":
+                m = blobs(R, rng, 10, R / 32)
+                rgb[m] = (230, 230, 190)
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n.startswith("bell_"):
+        return mk(lambda R, rng, A: (bevel(p_metal(R, rng, GOLD, A), R, 0.12, 0.2), uvm(info, R)))
+    if n in ("anvil_top", "chipped_anvil_top", "damaged_anvil_top"):
+        def f(R, rng, A):
+            rgb = p_metal(R, rng, (66, 66, 70), A)
+            k = {"anvil_top": 0, "chipped_anvil_top": 2, "damaged_anvil_top": 5}[n]
+            for _ in range(k):
+                rgb = cracks(rgb, R, rng)
+            return bevel(rgb, R, 0.1, 0.2), uvm(info, R)
+        return mk(f)
+    if n.startswith(("stonecutter_", "grindstone_")):
+        def f(R, rng, A):
+            if n == "stonecutter_saw":
+                rgb = p_metal(R, rng, (190, 190, 196), A)
+                return rgb, uvm(info, R)
+            if n.startswith("grindstone_") and n != "grindstone_pivot":
+                return p_rough(R, rng, (150, 148, 144), A * 1.2), uvm(info, R)
+            if n == "grindstone_pivot":
+                return p_planks(R, rng, WOODS["dark_oak"][0], A), uvm(info, R)
+            rgb = p_rough(R, rng, (124, 124, 126), A)
+            if n.endswith("top"):
+                rgb = put(rgb, box(R, 1, 7, 15, 9), fill(R, (60, 60, 64)))
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n.startswith("scaffolding_"):
+        def f(R, rng, A):
+            rgb = p_grain(R, rng, (210, 182, 100), A)
+            a = np.zeros((R, R))
+            s = R / 16.0
+            a[:int(2 * s), :] = 255; a[R - int(2 * s):, :] = 255
+            a[:, :int(2 * s)] = 255; a[:, R - int(2 * s):] = 255
+            if n != "scaffolding_top":
+                for i in range(R):
+                    j = int(i)
+                    a[i, max(0, j - int(s)):j + int(s)] = 255
+            else:
+                a[:] = 255
+            return rgb, a
+        return mk(f)
+    if n == "flower_pot":
+        return mk(lambda R, rng, A: (p_grain(R, rng, (150, 80, 56), A), uvm(info, R)))
+    if n in ("item_frame", "glow_item_frame"):
+        def f(R, rng, A):
+            rgb = p_grain(R, rng, (140, 110, 80) if n == "item_frame" else (120, 200, 190), A)
+            rgb = border(rgb, R, (100, 74, 46) if n == "item_frame" else (60, 150, 140), max(1, R // 8))
+            return rgb, None
+        return mk(f)
+    if n == "beacon":
+        return mk(lambda R, rng, A: (put(fill(R, (120, 230, 230)), box(R, 4, 4, 12, 12), fill(R, (230, 255, 255))), None))
+    if n == "conduit":
+        return mk(lambda R, rng, A: (p_planks(R, rng, (156, 130, 90), A), uvm(info, R)))
+    if n == "ladder":
+        def f(R, rng, A):
+            planks = WOODS["oak"][0]
+            rgb = p_planks(R, rng, planks, A)
+            a = np.where(cols(R, 2, 4) | cols(R, 12, 14) | rows(R, 1, 2.5) | rows(R, 5, 6.5)
+                         | rows(R, 9, 10.5) | rows(R, 13, 14.5), 255.0, 0.0)
+            a = np.where(cols(R, 2, 14) | (a > 0), a, 0)
+            return rgb, a
+        return mk(f)
+    if n in ("tripwire", "tripwire_hook"):
+        def f(R, rng, A):
+            if n == "tripwire":
+                rgb = fill(R, (200, 200, 200))
+                return rgb, np.where(rows(R, 7, 9), 255.0, 0.0)
+            return p_planks(R, rng, WOODS["oak"][0], A), uvm(info, R)
+        return mk(f)
+    if n in ("repeater", "repeater_on", "comparator", "comparator_on"):
+        def f(R, rng, A):
+            rgb = p_smooth(R, rng, (160, 158, 154), A)
+            on = n.endswith("_on")
+            red = (255, 50, 30) if on else (110, 30, 24)
+            rgb = put(rgb, cols(R, 7, 9) & rows(R, 2, 14), fill(R, red))
+            if n.startswith("comparator"):
+                for (x, y) in ((4, 3), (10, 3), (7, 11)):
+                    rgb = put(rgb, box(R, x, y, x + 2, y + 2), fill(R, red))
+            else:
+                for (x, y) in ((7, 3), (7, 10)):
+                    rgb = put(rgb, box(R, x, y, x + 2, y + 2), fill(R, red))
+            return rgb, None
+        return mk(f)
+    if n.startswith("redstone_dust"):
+        def f(R, rng, A):
+            rgb = fill(R, (236, 236, 236))  # the game tints dust by power level
+            if n == "redstone_dust_dot":
+                a = np.where(ring_mask(R, 0, 3.2), 255.0, 0.0)
+            elif n == "redstone_dust_overlay":
+                return rgb, np.zeros((R, R))
+            elif n == "redstone_dust_line0":
+                a = np.where(cols(R, 6.5, 9.5), 255.0, 0.0)
+            else:
+                a = np.where(rows(R, 6.5, 9.5), 255.0, 0.0)
+            a *= (rng.random((R, R)) > 0.15)
+            return rgb, a
+        return mk(f)
+    if n in ("iron_door_top", "iron_trapdoor"):
+        def f(R, rng, A):
+            rgb = bevel(p_metal(R, rng, IRON, A), R, 0.1, 0.2)
+            a = np.full((R, R), 255.0)
+            for (x, y) in ((4, 3), (9, 3)) if n == "iron_door_top" else ((3, 3), (9, 3), (3, 9), (9, 9)):
+                a[box(R, x, y, x + 4 if n == "iron_door_top" else x + 4, y + 4)] = 0
+            return rgb, a
+        return mk(f)
+    if n == "dirt_path_side":
+        def f(R, rng, A):
+            rgb = p_grain(R, rng, (134, 96, 66), A)
+            rgb = put(rgb, rows(R, 0, 3), shade((150, 122, 66), nz(R, rng) * 0.1 * A))
+            return rgb, None
+        return mk(f)
+    if n == "water_overlay":
+        return mk(lambda R, rng, A: (shade((170, 170, 176), nz(R, rng) * 0.08), np.full((R, R), 140.0)))
+    if n.endswith("_coral") or n.endswith("_coral_fan"):
+        return mk(lambda R, rng, A: coral_plant(n, R, rng, A, info))
+    if n.startswith(("pointed_dripstone_", "sulfur_spike_", "icicle_")):
+        col = (134, 108, 92) if n.startswith("pointed") else ((214, 200, 70) if n.startswith("sulfur") else (190, 220, 246))
+        return mk(lambda R, rng, A: spike(n, R, rng, A, info, col))
+    if n.endswith(("amethyst_cluster", "amethyst_bud")):
+        size = {"small": 5, "medium": 8, "large": 11}.get(n.split("_")[0], 14)
+        return mk(lambda R, rng, A: crystal(n, R, rng, A, (180, 120, 230), size))
+    if n == "ice_crystal":
+        return mk(lambda R, rng, A: crystal(n, R, rng, A, (200, 230, 255), 12))
+    vines = {
+        "vine": ((150, 150, 150), (150, 150, 150), None, False, True),
+        "twisting_vines": ((30, 160, 150), None, None, False, False),
+        "twisting_vines_plant": ((30, 160, 150), None, None, False, False),
+        "weeping_vines": ((160, 30, 40), None, None, True, False),
+        "weeping_vines_plant": ((160, 30, 40), None, None, True, False),
+        "cave_vines": ((70, 110, 40), (90, 140, 50), (120, 90, 40), True, False),
+        "cave_vines_lit": ((70, 110, 40), (90, 140, 50), (255, 190, 60), True, False),
+        "cave_vines_plant": ((70, 110, 40), (90, 140, 50), None, True, False),
+        "cave_vines_plant_lit": ((70, 110, 40), (90, 140, 50), (255, 190, 60), True, False),
+        "kelp": ((60, 120, 40), (70, 140, 50), None, False, False),
+        "kelp_plant": ((60, 120, 40), (70, 140, 50), None, False, False),
+        "hanging_roots": ((160, 120, 90), None, None, True, False),
+        "pale_hanging_moss": ((160, 166, 150), (176, 180, 166), None, True, False),
+        "pale_hanging_moss_tip": ((160, 166, 150), (176, 180, 166), None, True, False),
+        "seagrass": ((60, 140, 50), None, None, False, False),
+        "tall_seagrass_bottom": ((60, 140, 50), None, None, False, False),
+        "tall_seagrass_top": ((60, 140, 50), None, None, False, False),
+        "glow_lichen": ((120, 160, 140), (150, 200, 180), None, False, False),
+        "sculk_vein": ((20, 60, 70), (40, 140, 160), None, False, False),
+        "mangrove_roots_side": ((96, 70, 46), None, None, True, False),
+        "mangrove_roots_top": ((96, 70, 46), None, None, True, False),
+        "pale_moss_carpet_side_small": ((150, 156, 140), None, None, False, False),
+        "pale_moss_carpet_side_tall": ((150, 156, 140), None, None, False, False),
+        "twisting": None,
+    }
+    if n in vines and vines[n]:
+        col, leaf, berry, hang, tint = vines[n]
+        f = lambda R, rng, st: strands(R, rng, st["A"], col, 5, hang, leaf, berry)
+        f.tint = tint
+        return f
+    if n in ("cobweb",):
+        def f(R, rng, A):
+            img = Image.new("RGBA", (R, R), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            s = R / 16.0
+            c = (236, 236, 240, 255)
+            for ang in range(0, 360, 45):
+                a = math.radians(ang)
+                d.line([8 * s, 8 * s, (8 + 9 * math.cos(a)) * s, (8 + 9 * math.sin(a)) * s], fill=c)
+            for r in (2.5, 5, 7.5):
+                d.ellipse([(8 - r) * s, (8 - r) * s, (8 + r) * s, (8 + r) * s], outline=c)
+            a = np.array(img, float)
+            return a[..., :3], a[..., 3]
+        return mk(f)
+    small_plants = {
+        "sweet_berry_bush_stage0": ("grass", (50, 96, 40)), "sweet_berry_bush_stage1": ("grass", (50, 96, 40)),
+        "red_shrub": ("dead", (140, 40, 30)), "firefly_bush": ("grass", (80, 110, 40)),
+        "azalea_plant": ("dead", (110, 90, 50)), "mangrove_propagule": ("sapling", (100, 150, 60)),
+        "mangrove_propagule_hanging": ("sapling", (100, 150, 60)), "torchflower": ("flower", (240, 130, 30)),
+        "pink_petals_stem": ("grass", GREEN), "wildflowers_stem": ("grass", GREEN),
+        "bamboo_stage0": ("cane", None), "bamboo_singleleaf": ("grass", (100, 150, 40)),
+        "bamboo_small_leaves": ("grass", (100, 150, 40)), "bamboo_large_leaves": ("grass", (100, 150, 40)),
+        "pitcher_crop_bottom": ("grass", GREEN), "pitcher_crop_side": ("grass", GREEN),
+        "spore_blossom_base": ("grass", (70, 120, 40)), "big_dripleaf_stem": ("cane", None),
+        "small_dripleaf_stem_bottom": ("cane", None), "small_dripleaf_stem_top": ("cane", None),
+        "melon_stem": ("grass", GREEN), "pumpkin_stem": ("grass", GREEN),
+        "attached_melon_stem": ("grass", GREEN), "attached_pumpkin_stem": ("grass", GREEN),
+        "shelf_mushroom_stage0": ("mushroom", (150, 110, 80)), "shelf_mushroom_stage1": ("mushroom", (150, 110, 80)),
+        "shelf_mushroom_particle": ("mushroom", (150, 110, 80)),
+    }
+    if n in small_plants:
+        kind, col = small_plants[n]
+        if kind == "flower":
+            return lambda R, rng, st: plant(R, rng, "flower", col, ((250, 220, 120), "star"))
+        return lambda R, rng, st: plant(R, rng, kind, col)
+    berries = {"sweet_berry_bush_stage2": (180, 30, 40), "sweet_berry_bush_stage3": (200, 20, 40)}
+    if n in berries:
+        return lambda R, rng, st: plant(R, rng, "flower", berries[n], ((120, 20, 30), "small"))
+    if n.startswith(("pitcher_crop_", "torchflower_crop_stage")):
+        k = int(n[-1]) if n[-1].isdigit() else 0
+        return lambda R, rng, st: plant(R, rng, "crop", (90, 140, 220), "head", k, 5)
+    leafy = {"big_dripleaf_top": (90, 150, 50), "big_dripleaf_tip": (90, 150, 50), "big_dripleaf_side": (90, 150, 50),
+             "small_dripleaf_top": (90, 150, 50), "small_dripleaf_side": (90, 150, 50),
+             "azalea_top": (100, 140, 50), "azalea_side": (100, 140, 50), "flowering_azalea_top": (100, 140, 50),
+             "flowering_azalea_side": (100, 140, 50), "potted_azalea_bush_top": (100, 140, 50),
+             "potted_azalea_bush_side": (100, 140, 50), "potted_flowering_azalea_bush_top": (100, 140, 50),
+             "potted_flowering_azalea_bush_side": (100, 140, 50), "spore_blossom": (220, 110, 170),
+             "leaf_litter": (150, 110, 50), "pink_petals": (240, 170, 200), "wildflowers": (240, 220, 90),
+             "lily_pad_flower": (240, 170, 200), "frogspawn": (60, 60, 60), "sea_pickle": (110, 130, 40),
+             "resin_clump": (230, 120, 40), "cave_vines_flower": (255, 190, 60), "sunflower_top": (90, 140, 50),
+             "sunflower_front": (250, 200, 40), "sunflower_back": (90, 140, 50), "cocoa_stage0": (120, 140, 60),
+             "cocoa_stage1": (170, 120, 60), "cocoa_stage2": (130, 70, 30), "bamboo_stalk": (120, 150, 50),
+             "potted_azalea_bush_plant": (110, 90, 50), "potted_flowering_azalea_bush_plant": (110, 90, 50),
+             "crimson_roots_pot": (170, 30, 40), "warped_roots_pot": (30, 160, 150),
+             "open_eyeblossom_emissive": (250, 150, 40), "firefly_bush_emissive": (250, 240, 120),
+             "creaking_heart_top": (90, 82, 80), "straw_bed": (210, 186, 100), "straw_bed_particle": (210, 186, 100)}
+    if n in leafy:
+        c = leafy[n]
+
+        def f(R, rng, A):
+            if n.endswith("_emissive"):
+                a = np.where(blobs(R, rng, 4, R / 14), 255.0, 0.0)
+                return fill(R, c), a
+            if n.startswith("flowering_azalea") or n.startswith("potted_flowering"):
+                rgb = np.asarray(p_leaves(R, rng, c, A)[0], float).copy()
+                m = blobs(R, rng, 6, R / 14)
+                rgb[m] = (220, 120, 200)
+                return rgb, uvm(info, R)
+            if n in ("pink_petals", "wildflowers", "leaf_litter"):
+                a = np.where(blobs(R, rng, 12, R / 10), 255.0, 0.0)
+                return shade(c, nz(R, rng) * 0.12 * A), a
+            if n == "sunflower_front":
+                rgb = fill(R, c)
+                rgb = put(rgb, ring_mask(R, 0, 4), fill(R, (90, 60, 30)))
+                return rgb, np.where(ring_mask(R, 0, 7.5), 255.0, 0.0)
+            if n in ("frogspawn",):
+                rgb = fill(R, (30, 30, 30))
+                return rgb, np.where(blobs(R, rng, 14, R / 24), 255.0, 0.0)
+            if n == "straw_bed" or n == "straw_bed_particle":
+                return p_grain(R, rng, c, A * 1.4), uvm(info, R)
+            rgb = p_leaves(R, rng, c, A)[0] if "azalea" in n else p_grain(R, rng, c, A)
+            return rgb, uvm(info, R)
+        return mk(f)
+    if n.startswith(("sculk_sensor", "calibrated_sculk_sensor", "sculk_shrieker", "sculk_catalyst")):
+        def f(R, rng, A):
+            base = (14, 34, 44)
+            rgb = p_rough(R, rng, base, A * 1.3)
+            m = blobs(R, rng, 6, R / 12)
+            rgb[m] = shade((40, 160, 180), nz(R, rng) * 0.15)[m]
+            if "bloom" in n or "active" in n or "can_summon" in n:
+                rgb = rgb * 1.3
+            if "catalyst" in n and n.endswith(("side", "bottom", "side_bloom")):
+                rgb = put(rgb, rows(R, 8, 16), p_rough(R, rng, (220, 220, 210), A))
+            if "amethyst" in n:
+                rgb = put(rgb, fill(R, 0)[..., 0] > -1, shade((180, 120, 230), nz(R, rng) * 0.1))
+            return rgb, uvm(info, R)
+        return mk(f)
+    return None
+
+
+# =========================================================== second pass: the rest of the items
+#
+# Every item here is a small drawing made of Ember's own shapes and colours, picked by
+# the item's name. Layers the game tints (potion liquid, leather, tipped arrow heads,
+# firework stars) are drawn in light grey so the game's colour shows through.
+
+def rgba_t(c, a=255):
+    return tuple(int(max(0, min(255, v))) for v in c[:3]) + (a,)
+
+
+class Pen:
+    """Tiny drawing helper on a square canvas in 16-unit coordinates."""
+
+    def __init__(self, size=16):
+        self.size = size
+        self.s = size / 16.0
+        self.img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        self.d = ImageDraw.Draw(self.img)
+
+    def P(self, pts):
+        return [(x * self.s, y * self.s) for x, y in pts]
+
+    def poly(self, pts, c):
+        self.d.polygon(self.P(pts), fill=rgba_t(c))
+
+    def rect(self, x0, y0, x1, y1, c):
+        s = self.s
+        self.d.rectangle([x0 * s, y0 * s, max(x0 * s, x1 * s - 1), max(y0 * s, y1 * s - 1)], fill=rgba_t(c))
+
+    def ell(self, x0, y0, x1, y1, c):
+        s = self.s
+        self.d.ellipse([x0 * s, y0 * s, max(x0 * s, x1 * s - 1), max(y0 * s, y1 * s - 1)], fill=rgba_t(c))
+
+    def line(self, pts, c, w=1):
+        self.d.line(self.P(pts), fill=rgba_t(c), width=max(1, int(round(w * self.s))))
+
+    def dot(self, x, y, c):
+        self.rect(x, y, x + 1, y + 1, c)
+
+    def done(self, outline=True):
+        if outline and self.size == 16:
+            return outlined(self.img)
+        return self.img
+
+
+MOB_EGG = {  # base, spots (Ember's own picks)
+    "allay": ((70, 200, 240), (40, 150, 200)), "armadillo": ((170, 110, 100), (120, 70, 70)),
+    "axolotl": ((240, 160, 200), (170, 70, 110)), "bat": ((80, 60, 40), (30, 26, 20)),
+    "bee": ((240, 200, 60), (60, 40, 20)), "blaze": ((240, 170, 20), (255, 240, 120)),
+    "bogged": ((110, 120, 80), (70, 90, 50)), "breeze": ((180, 190, 240), (120, 100, 200)),
+    "camel": ((220, 170, 90), (160, 110, 50)), "camel_husk": ((200, 170, 120), (130, 100, 70)),
+    "cat": ((230, 200, 140), (140, 90, 50)), "cave_spider": ((20, 60, 70), (160, 20, 20)),
+    "chicken": ((230, 230, 230), (200, 30, 30)), "cod": ((190, 160, 110), (220, 200, 160)),
+    "copper_golem": ((200, 110, 70), (80, 170, 140)), "cow": ((70, 50, 36), (200, 200, 200)),
+    "creaking": ((90, 82, 80), (250, 140, 40)), "creeper": ((60, 170, 50), (20, 30, 20)),
+    "dolphin": ((60, 80, 110), (240, 240, 240)), "donkey": ((110, 96, 84), (80, 70, 60)),
+    "drowned": ((70, 160, 160), (110, 130, 60)), "elder_guardian": ((210, 210, 190), (120, 110, 150)),
+    "ender_dragon": ((30, 30, 34), (200, 90, 220)), "enderman": ((26, 26, 26), (10, 10, 10)),
+    "endermite": ((26, 26, 26), (110, 110, 110)), "evoker": ((150, 150, 150), (40, 40, 40)),
+    "fox": ((220, 120, 40), (230, 230, 220)), "frog": ((210, 120, 70), (240, 200, 150)),
+    "frostbite": ((200, 230, 250), (90, 140, 200)), "ghast": ((240, 240, 240), (190, 190, 190)),
+    "glow_squid": ((20, 90, 100), (90, 230, 200)), "goat": ((220, 210, 190), (100, 90, 80)),
+    "guardian": ((90, 140, 120), (240, 130, 40)), "happy_ghast": ((240, 240, 240), (240, 150, 180)),
+    "hoglin": ((200, 120, 100), (90, 70, 60)), "horse": ((190, 140, 90), (240, 230, 200)),
+    "husk": ((120, 110, 80), (220, 190, 130)), "iron_golem": ((210, 200, 190), (110, 150, 80)),
+    "llama": ((200, 170, 120), (130, 100, 70)), "magma_cube": ((60, 20, 10), (250, 200, 30)),
+    "mooshroom": ((160, 20, 20), (200, 200, 200)), "mule": ((50, 30, 20), (90, 60, 40)),
+    "nautilus": ((230, 210, 180), (190, 120, 90)), "ocelot": ((240, 220, 130), (90, 70, 40)),
+    "panda": ((240, 240, 240), (30, 30, 30)), "parched": ((210, 190, 150), (140, 110, 80)),
+    "parrot": ((20, 180, 30), (240, 20, 10)), "phantom": ((60, 80, 150), (130, 240, 40)),
+    "pig": ((240, 160, 160), (220, 120, 130)), "piglin": ((200, 140, 120), (240, 220, 140)),
+    "piglin_brute": ((80, 60, 40), (240, 220, 140)), "pillager": ((80, 90, 80), (150, 150, 150)),
+    "polar_bear": ((240, 240, 236), (150, 150, 140)), "pufferfish": ((240, 190, 40), (60, 170, 220)),
+    "rabbit": ((150, 110, 80), (90, 60, 40)), "ravager": ((120, 116, 110), (80, 70, 60)),
+    "salmon": ((160, 30, 30), (20, 100, 70)), "sheep": ((230, 230, 230), (240, 180, 180)),
+    "shulker": ((150, 100, 150), (80, 60, 90)), "silverfish": ((110, 110, 110), (60, 60, 60)),
+    "skeleton": ((190, 190, 190), (80, 80, 80)), "skeleton_horse": ((100, 100, 80), (220, 220, 210)),
+    "slime": ((90, 190, 80), (120, 220, 110)), "sniffer": ((140, 40, 30), (40, 150, 120)),
+    "snow_golem": ((220, 240, 250), (240, 140, 30)), "spider": ((50, 44, 40), (160, 20, 20)),
+    "squid": ((30, 70, 100), (100, 120, 150)), "stray": ((100, 120, 120), (220, 240, 240)),
+    "strider": ((150, 50, 50), (140, 140, 140)), "sulfur_cube": ((220, 210, 70), (150, 140, 40)),
+    "tadpole": ((110, 80, 60), (30, 20, 20)), "trader_llama": ((230, 170, 60), (60, 80, 160)),
+    "tropical_fish": ((240, 100, 30), (250, 240, 220)), "turtle": ((230, 230, 220), (40, 160, 160)),
+    "vex": ((120, 140, 160), (230, 230, 240)), "villager": ((90, 60, 50), (190, 130, 110)),
+    "vindicator": ((150, 150, 150), (30, 90, 90)), "wandering_trader": ((50, 90, 160), (230, 190, 100)),
+    "warden": ((14, 60, 70), (40, 200, 220)), "witch": ((50, 20, 20), (80, 160, 50)),
+    "wither": ((20, 20, 20), (70, 70, 70)), "wither_skeleton": ((30, 30, 30), (80, 80, 80)),
+    "wolf": ((220, 210, 200), (200, 170, 130)), "zoglin": ((200, 120, 100), (230, 230, 230)),
+    "zombie": ((0, 170, 170), (120, 160, 90)), "zombie_horse": ((50, 100, 50), (150, 200, 140)),
+    "zombie_nautilus": ((90, 150, 120), (200, 190, 150)), "zombie_villager": ((90, 60, 50), (120, 160, 90)),
+    "zombified_piglin": ((230, 150, 140), (80, 120, 50)), "cod_fish": ((190, 160, 110), (220, 200, 160)),
+}
+
+ARMOR_MAT = {"leather": (200, 200, 200), "chainmail": (150, 150, 156), "iron": (226, 226, 228),
+             "golden": (250, 214, 70), "diamond": (100, 236, 226), "netherite": (80, 72, 80),
+             "copper": (222, 126, 88), "turtle": (70, 170, 70)}
+TOOL_MAT = {"wooden": (164, 132, 80), "stone": (130, 130, 130), "copper": (222, 126, 88),
+            "iron": (226, 226, 228), "golden": (250, 214, 70), "diamond": (100, 236, 226),
+            "netherite": (80, 72, 80)}
+LIGHT_GREY = (226, 226, 226)
+GLASS = (210, 230, 240)
+CLAY = (176, 104, 74)
+PAPER = (232, 224, 200)
+
+
+def egg_icon(base, spots, rng):
+    p = Pen()
+    p.ell(4, 2, 12, 15, base)
+    for _ in range(5):
+        x, y = 4.5 + rng.random() * 6, 3 + rng.random() * 10
+        p.ell(x, y, x + 2, y + 2, spots)
+    p.dot(6, 4, lighten(base, 0.35))
+    return p.done()
+
+
+def bundle_icon(c, part=None):
+    p = Pen()
+    dk = darken(c, 0.3)
+    if part == "open_back":
+        p.poly([(3, 6), (13, 6), (12, 4), (4, 4)], dk)
+        return p.done(False)
+    if part == "open_front":
+        p.poly([(2, 8), (14, 8), (13, 15), (3, 15)], c)
+        p.line([(2, 8), (14, 8)], lighten(c, 0.3))
+        return p.done()
+    p.poly([(3, 7), (13, 7), (14, 14), (2, 14)], c)
+    p.poly([(5, 4), (11, 4), (12, 7), (4, 7)], dk)
+    p.line([(4, 7), (12, 7)], (120, 90, 60))
+    p.dot(7, 10, lighten(c, 0.3))
+    return p.done()
+
+
+def candle_icon(c):
+    p = Pen()
+    p.rect(6, 5, 10, 15, c)
+    p.rect(6, 5, 7, 15, lighten(c, 0.25))
+    p.rect(7, 3, 8, 5, (40, 36, 34))
+    return p.done()
+
+
+def armor_icon(kind, c, overlay=False):
+    p = Pen()
+    lt, dk = lighten(c, 0.3), darken(c, 0.3)
+    if overlay:  # untinted details on leather: buckles and trim
+        if kind == "helmet":
+            p.rect(3, 9, 13, 10, (110, 80, 50))
+        elif kind == "chestplate":
+            p.rect(7, 4, 9, 13, (110, 80, 50))
+        elif kind == "leggings":
+            p.rect(3, 3, 13, 4, (110, 80, 50))
+        elif kind == "boots":
+            p.rect(2, 13, 7, 14, (110, 80, 50)); p.rect(9, 13, 14, 14, (110, 80, 50))
+        return p.done(False)
+    if kind == "helmet":
+        p.poly([(2, 10), (2, 5), (5, 2), (11, 2), (14, 5), (14, 10), (11, 10), (11, 7), (5, 7), (5, 10)], c)
+        p.line([(3, 5), (5, 3), (11, 3)], lt)
+    elif kind == "chestplate":
+        p.poly([(1, 3), (5, 2), (8, 4), (11, 2), (15, 3), (15, 8), (12, 8), (12, 14), (4, 14), (4, 8), (1, 8)], c)
+        p.line([(8, 5), (8, 13)], dk)
+        p.line([(2, 4), (5, 3)], lt)
+    elif kind == "leggings":
+        p.poly([(3, 2), (13, 2), (13, 15), (9, 15), (8, 7), (7, 15), (3, 15)], c)
+        p.line([(3, 4), (13, 4)], dk)
+        p.line([(4, 5), (4, 14)], lt)
+    elif kind == "boots":
+        p.poly([(2, 6), (6, 6), (6, 12), (7, 15), (1, 15), (2, 12)], c)
+        p.poly([(10, 6), (14, 6), (14, 12), (15, 15), (9, 15), (10, 12)], c)
+        p.line([(3, 7), (3, 12)], lt); p.line([(11, 7), (11, 12)], lt)
+    elif kind == "horse_armor":
+        p.poly([(1, 6), (6, 3), (12, 3), (15, 6), (15, 11), (10, 13), (4, 13), (1, 10)], c)
+        p.poly([(10, 3), (14, 1), (15, 5)], dk)
+        p.line([(2, 7), (6, 4), (12, 4)], lt)
+    elif kind == "nautilus_armor":
+        p.ell(2, 3, 14, 14, c)
+        p.ell(5, 6, 11, 12, dk)
+        p.ell(7, 8, 9, 10, c)
+    elif kind == "wolf_armor":
+        p.poly([(2, 5), (14, 5), (14, 11), (11, 13), (5, 13), (2, 11)], c)
+        p.line([(3, 6), (13, 6)], lt)
+    return p.done()
+
+
+def spear_icon(c, size=16):
+    p = Pen(size)
+    for i in range(10):
+        p.dot(2 + i, 13 - i, HANDLE[0]); p.dot(3 + i, 13 - i, HANDLE[1])
+    p.poly([(11, 5), (15, 1), (14, 6), (12, 6)], c)
+    p.poly([(10, 4), (14, 1), (11, 5)], lighten(c, 0.3))
+    return p.done(size == 16)
+
+
+def door_icon(c, metal=False):
+    p = Pen()
+    p.rect(4, 1, 12, 15, c)
+    p.rect(4, 1, 5, 15, lighten(c, 0.2))
+    if metal:
+        p.rect(6, 3, 10, 7, darken(c, 0.35))
+    else:
+        p.rect(6, 3, 10, 7, darken(c, 0.25)); p.rect(6, 9, 10, 13, darken(c, 0.25))
+    p.dot(10, 8, (60, 60, 60))
+    return p.done()
+
+
+def sign_icon(c, hanging=False):
+    p = Pen()
+    if hanging:
+        p.line([(4, 1), (4, 5)], (90, 90, 96)); p.line([(12, 1), (12, 5)], (90, 90, 96))
+        p.rect(1, 5, 15, 13, c)
+        p.rect(1, 5, 15, 6, lighten(c, 0.2))
+    else:
+        p.rect(1, 2, 15, 10, c)
+        p.rect(1, 2, 15, 3, lighten(c, 0.2))
+        p.rect(7, 10, 9, 15, darken(c, 0.3))
+    for y in (7, 9) if hanging else (5, 7):
+        p.line([(3, y), (13, y)], darken(c, 0.35))
+    return p.done()
+
+
+def boat_icon(c, chest=False, raft=False):
+    p = Pen()
+    dk = darken(c, 0.3)
+    if raft:
+        p.rect(1, 8, 15, 13, c)
+        for x in (4, 8, 12):
+            p.line([(x, 8), (x, 12)], dk)
+    else:
+        p.poly([(1, 7), (15, 7), (13, 13), (3, 13)], c)
+        p.line([(1, 7), (15, 7)], lighten(c, 0.25))
+        p.line([(3, 12), (13, 12)], dk)
+    if chest:
+        p.rect(5, 3, 11, 8, (160, 110, 50))
+        p.rect(7, 5, 9, 6, (60, 60, 60))
+    return p.done()
+
+
+def dial_icon(frac, face, rim, hand, kind):
+    p = Pen()
+    p.ell(1, 1, 15, 15, rim)
+    p.ell(2.5, 2.5, 13.5, 13.5, face)
+    if kind == "clock":
+        a = frac * math.tau
+        # the face shows day (top) and night (bottom); it turns as the day goes by
+        p.d.pieslice([3 * p.s, 3 * p.s, 13 * p.s - 1, 13 * p.s - 1], math.degrees(a) + 90, math.degrees(a) + 270,
+                     fill=rgba_t((40, 50, 110)))
+        p.ell(7, 4, 9, 6, (250, 220, 80))
+        p.line([(8, 2.5), (8, 5)], (60, 40, 20))
+    else:
+        a = frac * math.tau - math.pi / 2
+        x, y = 8 + 5 * math.cos(a), 8 + 5 * math.sin(a)
+        p.line([(8, 8), (x, y)], hand, 1)
+        p.line([(8, 8), (8 - 2.5 * math.cos(a), 8 - 2.5 * math.sin(a))], (200, 200, 200), 1)
+    return p.done()
+
+
+def light_icon(level):
+    p = Pen()
+    glow = mix((90, 90, 110), (255, 240, 150), level / 15)
+    p.ell(4, 2, 12, 10, glow)
+    p.rect(6, 10, 10, 13, (150, 150, 150))
+    p.rect(7, 13, 9, 14, (110, 110, 110))
+    for i in range(min(4, level // 4 + (1 if level else 0))):
+        a = -math.pi / 2 + (i - 1.5) * 0.7
+        p.line([(8 + 5 * math.cos(a), 6 + 5 * math.sin(a)), (8 + 7 * math.cos(a), 6 + 7 * math.sin(a))], glow)
+    return p.done(False)
+
+
+def sherd_icon(name, rng):
+    p = Pen()
+    p.poly([(2, 3), (13, 1), (15, 12), (4, 15), (1, 9)], CLAY)
+    p.line([(2, 3), (13, 1)], lighten(CLAY, 0.2))
+    mark = darken(CLAY, 0.55)
+    h = int(hashlib.sha256(name.encode()).hexdigest(), 16)
+    # a small pictogram of the sherd's name, drawn from simple strokes
+    pics = {
+        "angler": [((5, 10), (11, 4)), ((11, 4), (11, 8))], "archer": [((5, 5), (11, 11)), ((5, 11), (8, 8))],
+        "arms_up": [((8, 5), (8, 11)), ((5, 5), (8, 8)), ((11, 5), (8, 8))], "blade": [((5, 11), (11, 5))],
+        "brewer": [((6, 6), (10, 6)), ((6, 6), (6, 11)), ((10, 6), (10, 11)), ((6, 11), (10, 11))],
+        "burn": [((8, 4), (6, 11)), ((8, 4), (10, 11))], "danger": [((8, 4), (8, 9)), ((8, 11), (8, 12))],
+        "explorer": [((5, 8), (11, 8)), ((8, 5), (8, 11))], "flow": [((5, 6), (11, 6)), ((5, 9), (11, 9))],
+        "friend": [((5, 7), (11, 7)), ((6, 10), (10, 10))], "guster": [((5, 5), (11, 11)), ((11, 5), (5, 11))],
+        "heart": [((5, 6), (8, 10)), ((11, 6), (8, 10))], "heartbreak": [((5, 6), (8, 10)), ((11, 6), (9, 8))],
+        "howl": [((5, 11), (8, 5)), ((8, 5), (11, 11))], "miner": [((5, 6), (11, 6)), ((8, 6), (8, 12))],
+        "mourner": [((6, 5), (10, 5)), ((8, 5), (8, 12))], "plenty": [((5, 6), (11, 6)), ((5, 6), (8, 12)), ((11, 6), (8, 12))],
+        "prize": [((8, 4), (11, 8)), ((11, 8), (8, 12)), ((8, 12), (5, 8)), ((5, 8), (8, 4))],
+        "scrape": [((5, 5), (11, 5)), ((5, 8), (11, 8)), ((5, 11), (11, 11))], "sheaf": [((6, 5), (6, 11)), ((8, 4), (8, 11)), ((10, 5), (10, 11))],
+        "shelter": [((5, 9), (8, 5)), ((8, 5), (11, 9)), ((6, 9), (6, 12)), ((10, 9), (10, 12))],
+        "skull": [((6, 6), (10, 6)), ((6, 6), (6, 10)), ((10, 6), (10, 10)), ((7, 11), (9, 11))],
+        "snort": [((5, 8), (11, 8)), ((7, 7), (7, 9)), ((9, 7), (9, 9))],
+    }
+    key = name.replace("_pottery_sherd", "")
+    for a, b in pics.get(key, [((5, 5 + h % 6), (11, 11 - h % 5))]):
+        p.line([a, b], mark)
+    return p.done()
+
+
+def template_icon(c):
+    p = Pen()
+    p.rect(2, 1, 14, 15, (60, 70, 90))
+    p.rect(3, 2, 13, 14, (90, 104, 130))
+    p.poly([(8, 4), (12, 8), (8, 12), (4, 8)], c)
+    p.dot(8, 8, lighten(c, 0.4))
+    return p.done()
+
+
+def pattern_icon(c):
+    p = Pen()
+    p.rect(3, 1, 13, 15, PAPER)
+    p.rect(3, 1, 13, 2, lighten(PAPER, 0.2))
+    p.ell(5, 5, 11, 11, c)
+    return p.done()
+
+
+def disc_icon(label):
+    p = Pen()
+    p.ell(1, 1, 15, 15, (28, 28, 32))
+    p.ell(3, 3, 13, 13, (44, 44, 50))
+    p.ell(5, 5, 11, 11, label)
+    p.dot(7.5, 7.5, (10, 10, 10))
+    p.line([(4, 5), (6, 3)], (90, 90, 100))
+    return p.done()
+
+
+def map_icon(mark=None, filled=False):
+    p = Pen()
+    p.rect(1, 1, 15, 15, PAPER)
+    p.rect(2, 2, 14, 14, (200, 188, 150) if filled or mark else (220, 210, 180))
+    if filled or mark:
+        p.poly([(3, 10), (6, 6), (9, 9), (13, 4), (13, 13), (3, 13)], (130, 170, 100))
+    if mark:
+        p.line([(7, 7), (10, 10)], mark, 1); p.line([(10, 7), (7, 10)], mark, 1)
+    return p.done()
+
+
+def bottle_icon(liquid=None, kind="potion", overlay=False):
+    p = Pen()
+    if overlay:
+        p.ell(4, 7, 12, 15, LIGHT_GREY)
+        return p.done(False)
+    p.rect(7, 1, 9, 2, (140, 100, 60))
+    p.rect(6.5, 2, 9.5, 6, GLASS)
+    if kind == "splash":
+        p.poly([(4, 7), (12, 7), (13, 15), (3, 15)], GLASS)
+    elif kind == "lingering":
+        p.ell(3, 6, 13, 15, GLASS); p.rect(5, 5, 11, 7, GLASS)
+    else:
+        p.ell(4, 6, 12, 15, GLASS)
+    if liquid:
+        p.ell(5, 8, 11, 14, liquid)
+    p.dot(5, 8, (250, 250, 255))
+    img = p.done()
+    if not liquid and kind in ("potion", "splash", "lingering"):
+        a = np.array(img)
+        hole = np.zeros((16, 16), bool)
+        hole[8:14, 5:11] = True  # the tinted overlay shows through here
+        a[hole & (a[..., 3] > 0) & (a[..., 0] > 150)] = (0, 0, 0, 0)
+        img = Image.fromarray(a, "RGBA")
+    return img
+
+
+def bucket_icon(contents=None, fish=None):
+    p = Pen()
+    p.poly([(3, 4), (13, 4), (12, 14), (4, 14)], (190, 190, 196))
+    p.poly([(4, 5), (12, 5), (11, 13), (5, 13)], (150, 150, 158))
+    p.line([(3, 4), (8, 1), (13, 4)], (110, 110, 116))
+    if contents:
+        p.ell(4, 3, 12, 7, contents)
+    if fish:
+        p.ell(5, 7, 11, 11, fish)
+        p.poly([(10, 9), (12, 7), (12, 11)], fish)
+    return p.done()
+
+
+FOOD = {  # name: (shape, colour, second colour)
+    "beef": ("meat", (200, 60, 60), (240, 200, 200)), "cooked_beef": ("meat", (120, 70, 40), (170, 110, 70)),
+    "chicken": ("leg", (240, 200, 180), (250, 240, 230)), "cooked_chicken": ("leg", (200, 130, 60), (240, 230, 220)),
+    "mutton": ("meat", (210, 80, 70), (240, 230, 220)), "cooked_mutton": ("meat", (140, 80, 50), (210, 190, 160)),
+    "porkchop": ("meat", (240, 150, 150), (250, 220, 220)), "cooked_porkchop": ("meat", (200, 140, 80), (240, 210, 170)),
+    "rabbit": ("leg", (230, 160, 150), (250, 230, 220)), "cooked_rabbit": ("leg", (190, 120, 70), (230, 210, 190)),
+    "cod": ("fish", (190, 160, 110), (220, 200, 160)), "cooked_cod": ("fish", (220, 190, 140), (240, 230, 200)),
+    "salmon": ("fish", (200, 70, 60), (240, 150, 130)), "cooked_salmon": ("fish", (210, 110, 80), (240, 170, 140)),
+    "tropical_fish": ("fish", (240, 120, 40), (250, 250, 240)), "pufferfish": ("round", (240, 200, 60), (90, 170, 220)),
+    "bread": ("loaf", (210, 150, 70), (240, 200, 120)), "baked_potato": ("round", (210, 160, 80), (240, 220, 140)),
+    "potato": ("round", (210, 170, 100), (190, 150, 90)), "poisonous_potato": ("round", (170, 190, 90), (120, 150, 60)),
+    "carrot": ("carrot", (250, 130, 30), (80, 170, 50)), "golden_carrot": ("carrot", (250, 210, 60), (250, 240, 150)),
+    "beetroot": ("root", (170, 30, 50), (80, 150, 50)), "melon_slice": ("slice", (230, 60, 50), (90, 170, 60)),
+    "glistering_melon_slice": ("slice", (250, 160, 60), (250, 220, 80)), "pumpkin_pie": ("pie", (220, 150, 60), (240, 210, 150)),
+    "cookie": ("round", (200, 140, 70), (90, 50, 30)), "sweet_berries": ("berries", (200, 20, 40), (80, 130, 50)),
+    "glow_berries": ("berries", (250, 190, 60), (80, 130, 50)), "chorus_fruit": ("round", (150, 100, 160), (210, 170, 220)),
+    "popped_chorus_fruit": ("round", (190, 150, 200), (230, 210, 240)), "dried_kelp": ("leaf", (60, 80, 40), (90, 110, 60)),
+    "rotten_flesh": ("meat", (140, 110, 70), (100, 130, 60)), "spider_eye": ("round", (140, 30, 50), (40, 10, 20)),
+    "fermented_spider_eye": ("round", (150, 80, 70), (90, 30, 40)), "cake": ("pie", (246, 242, 236), (200, 30, 40)),
+    "egg": ("egg", (240, 230, 200), (220, 200, 170)), "brown_egg": ("egg", (190, 130, 80), (160, 100, 60)),
+    "blue_egg": ("egg", (140, 200, 230), (100, 160, 200)), "snowball": ("round", (246, 250, 252), (210, 230, 240)),
+    "slime_ball": ("round", (110, 200, 90), (160, 240, 140)), "magma_cream": ("round", (230, 130, 40), (250, 220, 80)),
+    "clay_ball": ("round", (170, 176, 190), (200, 206, 216)), "ice_ball": ("round", (200, 230, 255), (240, 250, 255)),
+    "cocoa_beans": ("berries", (120, 70, 30), (90, 50, 20)), "nether_wart": ("berries", (150, 20, 30), (110, 10, 20)),
+    "ender_eye": ("round", (50, 150, 120), (30, 60, 40)), "heart_of_the_sea": ("round", (40, 110, 200), (120, 220, 240)),
+    "fire_charge": ("round", (60, 40, 30), (250, 150, 40)), "wind_charge": ("round", (190, 200, 240), (240, 240, 255)),
+    "resin_clump": ("round", (230, 120, 40), (250, 180, 80)), "glowstone_dust": ("dust", (250, 220, 100), None),
+    "gunpowder": ("dust", (90, 90, 90), None), "sugar": ("dust", (246, 246, 246), None),
+    "blaze_powder": ("dust", (250, 160, 30), None), "bone_meal": ("dust", (230, 230, 220), None),
+    "honeycomb": ("hex", (240, 180, 40), (250, 220, 100)), "turtle_scute": ("hex", (60, 160, 60), (110, 200, 100)),
+    "armadillo_scute": ("hex", (170, 110, 100), (210, 150, 140)), "shulker_shell": ("shell", (150, 100, 150), (190, 150, 190)),
+    "nautilus_shell": ("shell", (230, 210, 180), (190, 120, 90)), "phantom_membrane": ("leaf", (200, 200, 180), (230, 230, 210)),
+    "rabbit_hide": ("leaf", (170, 130, 90), (200, 160, 120)), "leather": ("leaf", (160, 90, 50), (190, 120, 70)),
+    "rabbit_foot": ("leg", (200, 170, 120), (240, 220, 190)), "ink_sac": ("round", (30, 30, 40), (70, 70, 90)),
+    "glow_ink_sac": ("round", (30, 120, 120), (120, 240, 210)), "ghast_tear": ("tear", (220, 240, 250), (250, 255, 255)),
+    "prismarine_crystals": ("dust", (200, 240, 220), None), "echo_shard": ("shard", (20, 80, 100), (60, 200, 220)),
+    "prismarine_shard": ("shard", (90, 160, 150), (140, 210, 190)), "netherite_scrap": ("shard", (90, 70, 60), (130, 110, 100)),
+    "disc_fragment_5": ("shard", (40, 40, 50), (90, 110, 120)), "nether_star": ("star", (240, 240, 250), (200, 220, 250)),
+    "resin_brick": ("brick", (220, 110, 40), (250, 170, 80)), "beetroot_seeds": ("seeds", (200, 180, 130), None),
+    "wheat_seeds": ("seeds", (80, 160, 50), None), "melon_seeds": ("seeds", (40, 40, 30), None),
+    "pumpkin_seeds": ("seeds", (230, 220, 170), None), "torchflower_seeds": ("seeds", (120, 140, 60), None),
+    "pitcher_pod": ("round", (90, 140, 200), (60, 110, 60)), "feather": ("feather", (240, 240, 240), (200, 200, 200)),
+    "bone": ("bone", (236, 232, 216), (200, 196, 180)), "string": ("string", (240, 240, 240), None),
+    "paper": ("paper", PAPER, None), "wheat": ("crop", (214, 186, 80), None),
+}
+
+
+def food_icon(shape, c, c2, rng):
+    p = Pen()
+    lt, dk = lighten(c, 0.3), darken(c, 0.3)
+    c2 = c2 or lt
+    if shape == "meat":
+        p.poly([(2, 9), (4, 4), (10, 2), (14, 5), (13, 11), (7, 14), (3, 13)], c)
+        p.line([(5, 6), (11, 5)], c2); p.line([(4, 10), (10, 11)], c2)
+    elif shape == "leg":
+        p.ell(2, 2, 11, 11, c)
+        p.line([(10, 10), (14, 14)], c2, 2)
+        p.dot(14, 14, c2)
+    elif shape == "fish":
+        p.ell(1, 5, 12, 11, c)
+        p.poly([(11, 8), (15, 5), (15, 11)], dk)
+        p.dot(3, 7, (20, 20, 20)); p.line([(4, 9), (10, 9)], c2)
+    elif shape == "round":
+        p.ell(3, 3, 13, 13, c)
+        p.ell(5, 5, 8, 8, c2)
+    elif shape == "egg":
+        p.ell(4, 2, 12, 14, c); p.dot(6, 5, lighten(c, 0.4))
+    elif shape == "loaf":
+        p.ell(1, 5, 15, 13, c)
+        for x in (4, 7, 10):
+            p.line([(x, 7), (x + 2, 10)], c2)
+    elif shape == "carrot":
+        p.poly([(3, 13), (11, 4), (13, 6)], c)
+        p.line([(11, 4), (14, 1)], c2); p.line([(12, 5), (15, 3)], c2)
+    elif shape == "root":
+        p.ell(3, 5, 12, 14, c); p.line([(8, 5), (8, 1)], c2); p.line([(8, 5), (11, 2)], c2)
+    elif shape == "slice":
+        p.poly([(2, 4), (14, 4), (8, 14)], c); p.line([(2, 4), (14, 4)], c2, 1.5)
+        for x in (6, 8, 10):
+            p.dot(x, 6, (30, 30, 30))
+    elif shape == "pie":
+        p.ell(1, 4, 15, 14, darken(c, 0.2)); p.ell(2, 4, 14, 11, c)
+        p.dot(6, 7, c2); p.dot(9, 6, c2); p.dot(10, 8, c2)
+    elif shape == "berries":
+        for (x, y) in ((4, 7), (8, 5), (9, 9), (5, 11)):
+            p.ell(x, y, x + 4, y + 4, c)
+            p.dot(x + 1, y + 1, lighten(c, 0.4))
+        p.line([(8, 5), (10, 1)], c2)
+    elif shape == "leaf":
+        p.poly([(2, 3), (13, 2), (14, 13), (3, 14)], c)
+        p.line([(3, 4), (13, 13)], c2)
+    elif shape == "dust":
+        p.ell(3, 8, 13, 14, c); p.ell(5, 6, 11, 11, c)
+        for _ in range(4):
+            x, y = 4 + rng.random() * 8, 7 + rng.random() * 6
+            p.dot(x, y, lighten(c, 0.35))
+    elif shape == "hex":
+        p.poly([(8, 2), (13, 5), (13, 11), (8, 14), (3, 11), (3, 5)], c)
+        p.poly([(8, 5), (10.5, 6.5), (10.5, 9.5), (8, 11), (5.5, 9.5), (5.5, 6.5)], c2)
+    elif shape == "shell":
+        p.d.pieslice([2 * p.s, 3 * p.s, 14 * p.s - 1, 15 * p.s - 1], 180, 360, fill=rgba_t(c))
+        p.rect(2, 9, 14, 12, c2)
+    elif shape == "tear":
+        p.poly([(8, 2), (12, 9), (8, 14), (4, 9)], c); p.dot(6, 9, c2)
+    elif shape == "shard":
+        p.poly([(4, 13), (6, 3), (12, 5), (11, 13)], c); p.line([(6, 3), (12, 5)], c2)
+    elif shape == "star":
+        p.poly([(8, 1), (10, 6), (15, 7), (11, 10), (12, 15), (8, 12), (4, 15), (5, 10), (1, 7), (6, 6)], c)
+        p.ell(6, 6, 10, 10, c2)
+    elif shape == "brick":
+        p.poly([(2, 8), (8, 4), (14, 7), (8, 11)], c); p.poly([(2, 9), (8, 12), (14, 8), (14, 9), (8, 13), (2, 10)], dk)
+    elif shape == "seeds":
+        for _ in range(6):
+            x, y = 3 + rng.random() * 9, 4 + rng.random() * 9
+            p.ell(x, y, x + 2, y + 2.5, c)
+        return p.done(False)
+    elif shape == "feather":
+        p.line([(3, 14), (13, 2)], (180, 180, 180))
+        p.poly([(5, 11), (12, 2), (14, 4), (7, 13)], c)
+    elif shape == "bone":
+        p.line([(3, 13), (13, 3)], c, 2)
+        for (x, y) in ((2, 12), (4, 14), (12, 2), (14, 4)):
+            p.ell(x - 1.5, y - 1.5, x + 1.5, y + 1.5, c)
+    elif shape == "string":
+        p.line([(3, 13), (6, 6), (10, 10), (13, 3)], c)
+        return p.done(False)
+    elif shape == "paper":
+        p.poly([(2, 3), (13, 2), (14, 13), (3, 14)], c)
+    elif shape == "crop":
+        for x in (5, 8, 11):
+            p.line([(x, 15), (x, 4)], (190, 160, 70))
+            p.ell(x - 1.5, 2, x + 1.5, 7, c)
+    return p.done()
+
+
+def bowl_icon(contents=None):
+    p = Pen()
+    p.d.pieslice([2 * p.s, 2 * p.s, 14 * p.s - 1, 14 * p.s - 1], 0, 180, fill=rgba_t((130, 90, 50)))
+    if contents:
+        p.ell(3, 6, 13, 10, contents)
+    return p.done()
+
+
+def book_icon(cover, glow=False, written=False, writable=False):
+    p = Pen()
+    p.rect(3, 2, 13, 15, cover)
+    p.rect(3, 2, 5, 15, darken(cover, 0.3))
+    p.rect(12, 3, 13, 14, PAPER)
+    if glow:
+        p.dot(8, 6, (230, 150, 255)); p.dot(10, 10, (230, 150, 255))
+    if writable:
+        p.line([(10, 12), (15, 3)], (30, 30, 30))
+    if written:
+        p.line([(7, 6), (11, 6)], (250, 220, 120))
+    return p.done()
+
+
+def stick_with(top, c):
+    p = Pen()
+    for i in range(10):
+        p.dot(2 + i, 13 - i, HANDLE[0]); p.dot(3 + i, 13 - i, HANDLE[1])
+    if top == "rod_line":
+        p.line([(12, 3), (14, 12)], (230, 230, 230))
+    elif top:
+        p.ell(11, 1, 15, 6, c)
+    return p.done()
+
+
+def cart_icon(cargo=None):
+    p = Pen()
+    p.poly([(1, 6), (15, 6), (14, 12), (2, 12)], (120, 120, 126))
+    p.rect(2, 7, 14, 8, (80, 80, 86))
+    p.ell(3, 11, 6, 14, (50, 50, 54)); p.ell(10, 11, 13, 14, (50, 50, 54))
+    if cargo:
+        p.rect(4, 2, 12, 7, cargo)
+        p.rect(4, 2, 12, 3, lighten(cargo, 0.25))
+    return p.done()
+
+
+def bow_icon(pull=-1, cross=False, loaded=None):
+    p = Pen()
+    wood = (130, 90, 50)
+    if cross:
+        p.line([(2, 14), (13, 3)], wood, 1.5)
+        p.line([(4, 4), (14, 12)], (90, 90, 96), 1.5)
+        p.line([(4, 4), (8, 8), (14, 12)], (230, 230, 230))
+        if loaded == "arrow":
+            p.line([(5, 11), (13, 3)], (200, 200, 200))
+        elif loaded == "firework":
+            p.rect(9, 3, 13, 7, (200, 40, 40))
+        return p.done()
+    bend = 0 if pull < 0 else pull + 1
+    p.d.arc([(2 - bend) * p.s, (2 - bend) * p.s, (16 + bend) * p.s, (16 + bend) * p.s], 180, 270,
+            fill=rgba_t(wood), width=max(1, int(1.5 * p.s)))
+    p.line([(2, 9 + bend), (9 + bend, 2)], (230, 230, 230))
+    if pull >= 0:
+        p.line([(4 + bend, 12), (13, 3)], (200, 200, 200))
+    return p.done()
+
+
+def arrow_icon(head=(200, 200, 200), base=True, glow=None):
+    p = Pen()
+    if base:
+        p.line([(3, 13), (12, 4)], (130, 90, 50))
+        p.poly([(2, 12), (4, 14), (2, 15), (1, 13)], glow or (240, 240, 240))
+    if head:
+        p.poly([(11, 3), (15, 1), (13, 5)], head)
+    return p.done()
+
+
+def item2(n, info, rng):
+    """Returns {rel_path: PIL image} for item n, or None to leave the game's own."""
+    out = lambda img: {f"textures/item/{n}.png": img}
+    if n.endswith("_spawn_egg"):
+        mob = n[:-len("_spawn_egg")]
+        base, spots = MOB_EGG.get(mob, (tuple(int(v) for v in rng.integers(60, 230, 3)),
+                                        tuple(int(v) for v in rng.integers(20, 200, 3))))
+        return out(egg_icon(base, spots, rng))
+    if n.startswith("bundle") or n.endswith(("_bundle", "_bundle_open_back", "_bundle_open_front")):
+        d, c = dye_of(n)
+        c = c or (160, 110, 70)
+        part = "open_back" if n.endswith("open_back") else ("open_front" if n.endswith("open_front") else None)
+        return out(bundle_icon(c, part))
+    if n == "candle" or n.endswith("_candle"):
+        d, c = dye_of(n)
+        return out(candle_icon(c or (230, 214, 168)))
+    if n.endswith("_cushion"):
+        d, c = dye_of(n)
+        p = Pen(); p.ell(2, 5, 14, 13, c); p.ell(4, 6, 9, 9, lighten(c, 0.3))
+        return out(p.done())
+    if n.endswith("_harness"):
+        d, c = dye_of(n)
+        p = Pen(); p.rect(2, 4, 14, 7, (130, 90, 50)); p.rect(3, 7, 13, 12, c); p.rect(6, 12, 10, 14, (90, 90, 96))
+        return out(p.done())
+    for kind in ("helmet", "chestplate", "leggings", "boots"):
+        if n.endswith("_" + kind) or n.endswith("_" + kind + "_overlay"):
+            mat = n.split("_")[0]
+            if mat in ARMOR_MAT:
+                c = LIGHT_GREY if mat == "leather" else ARMOR_MAT[mat]
+                return out(armor_icon(kind, c, n.endswith("_overlay")))
+    if n.endswith("horse_armor") or n.endswith("horse_armor_overlay"):
+        mat = n.split("_")[0]
+        c = LIGHT_GREY if mat == "leather" else ARMOR_MAT.get(mat, IRON)
+        return out(armor_icon("horse_armor", c, n.endswith("overlay")))
+    if n.endswith("_nautilus_armor"):
+        return out(armor_icon("nautilus_armor", ARMOR_MAT.get(n.split("_")[0], IRON)))
+    if n in ("wolf_armor", "wolf_armor_overlay"):
+        return out(armor_icon("wolf_armor", (190, 150, 120), n.endswith("overlay")))
+    if n.endswith("_spear") or n.endswith("_spear_in_hand"):
+        c = TOOL_MAT.get(n.split("_")[0], IRON)
+        size = info.get("w", 16) if info else 16
+        return out(spear_icon(c, size))
+    if n.endswith("_door"):
+        if "copper" in n:
+            return out(door_icon(copper_of(n), True))
+        if n == "iron_door":
+            return out(door_icon(IRON, True))
+        return out(door_icon(wood_of(n)[0]))
+    if n.endswith("_hanging_sign") or n.endswith("_sign"):
+        return out(sign_icon(wood_of(n)[0], n.endswith("_hanging_sign")))
+    if n.endswith(("_boat", "_raft")):
+        return out(boat_icon(wood_of(n)[0], "_chest_" in n, n.endswith("_raft")))
+    if n.startswith("clock_"):
+        return out(dial_icon(int(n[6:]) / 64.0, (250, 214, 70), (200, 160, 40), None, "clock"))
+    if n.startswith("compass_"):
+        return out(dial_icon(int(n[8:]) / 32.0, (210, 210, 214), (110, 110, 116), (220, 30, 30), "compass"))
+    if n.startswith("recovery_compass_"):
+        return out(dial_icon(int(n[17:]) / 32.0, (40, 60, 70), (30, 30, 36), (60, 220, 230), "compass"))
+    if n.startswith("light_") and n[6:].isdigit():
+        return out(light_icon(int(n[6:])))
+    if n.endswith("_pottery_sherd"):
+        return out(sherd_icon(n, rng))
+    if n.endswith("_smithing_template"):
+        h = int(hashlib.sha256(n.encode()).hexdigest()[:6], 16)
+        c = (60 + h % 190, 60 + (h >> 8) % 190, 60 + (h >> 16) % 190)
+        if n.startswith("netherite_upgrade"):
+            c = (80, 72, 80)
+        return out(template_icon(c))
+    if n.endswith("_banner_pattern"):
+        h = int(hashlib.sha256(n.encode()).hexdigest()[:6], 16)
+        return out(pattern_icon((40 + h % 160, 40 + (h >> 8) % 160, 40 + (h >> 16) % 160)))
+    if n.startswith("music_disc_"):
+        h = int(hashlib.sha256(n.encode()).hexdigest()[:6], 16)
+        return out(disc_icon((60 + h % 190, 60 + (h >> 8) % 190, 60 + (h >> 16) % 190)))
+    if n.endswith("_map") or n in ("map", "filled_map"):
+        if n == "map":
+            return out(map_icon())
+        if n == "filled_map":
+            return out(map_icon(filled=True))
+        h = int(hashlib.sha256(n.encode()).hexdigest()[:6], 16)
+        return out(map_icon((150 + h % 100, 30 + (h >> 8) % 80, 30 + (h >> 16) % 80)))
+    bottles = {"potion": ("potion", None), "splash_potion": ("splash", None), "lingering_potion": ("lingering", None),
+               "glass_bottle": ("potion", None), "experience_bottle": ("potion", (120, 240, 60)),
+               "honey_bottle": ("potion", (250, 180, 40)), "dragon_breath": ("potion", (230, 120, 200)),
+               "ominous_bottle": ("potion", (60, 40, 80))}
+    if n in bottles:
+        kind, liquid = bottles[n]
+        img = bottle_icon(liquid, kind)
+        if n == "glass_bottle":
+            img = bottle_icon(None, "potion")
+            a = np.array(bottle_icon((1, 1, 1), "potion"))
+            img = Image.fromarray(np.where((a[..., :3] == 1).all(-1)[..., None], (0, 0, 0, 0), a).astype(np.uint8), "RGBA")
+        return out(img)
+    if n == "potion_overlay":
+        return out(bottle_icon(overlay=True))
+    buckets = {"bucket": (None, None), "water_bucket": ((60, 90, 220), None), "lava_bucket": ((240, 110, 20), None),
+               "milk_bucket": ((250, 250, 250), None), "powder_snow_bucket": ((240, 246, 250), None),
+               "axolotl_bucket": ((60, 90, 220), (240, 160, 200)), "cod_bucket": ((60, 90, 220), (190, 160, 110)),
+               "salmon_bucket": ((60, 90, 220), (200, 70, 60)), "pufferfish_bucket": ((60, 90, 220), (240, 200, 60)),
+               "tropical_fish_bucket": ((60, 90, 220), (240, 120, 40)), "tadpole_bucket": ((60, 90, 220), (110, 80, 60)),
+               "sulfur_cube_bucket": ((60, 90, 220), (220, 210, 70))}
+    if n in buckets:
+        return out(bucket_icon(*buckets[n]))
+    if n in FOOD:
+        shape, c, c2 = FOOD[n]
+        return out(food_icon(shape, c, c2, rng))
+    stews = {"bowl": None, "mushroom_stew": (170, 120, 80), "rabbit_stew": (180, 110, 60),
+             "beetroot_soup": (170, 30, 50), "suspicious_stew": (150, 120, 70)}
+    if n in stews:
+        return out(bowl_icon(stews[n]))
+    books = {"book": ((140, 80, 40), {}), "enchanted_book": ((120, 40, 160), {"glow": True}),
+             "writable_book": ((140, 80, 40), {"writable": True}), "written_book": ((140, 80, 40), {"written": True}),
+             "knowledge_book": ((180, 40, 40), {"glow": True})}
+    if n in books:
+        c, kw = books[n]
+        return out(book_icon(c, **kw))
+    sticks = {"fishing_rod": ("rod_line", None), "fishing_rod_cast": (None, None),
+              "carrot_on_a_stick": (True, (250, 130, 30)), "warped_fungus_on_a_stick": (True, (30, 150, 130)),
+              "blaze_rod": (None, None), "breeze_rod": (None, None)}
+    if n in sticks:
+        if n in ("blaze_rod", "breeze_rod"):
+            c = (250, 190, 40) if n == "blaze_rod" else (170, 180, 240)
+            p = Pen(); p.line([(3, 13), (13, 3)], c, 2); p.line([(4, 13), (13, 4)], lighten(c, 0.4))
+            return out(p.done())
+        top, c = sticks[n]
+        return out(stick_with(top, c))
+    carts = {"minecart": None, "chest_minecart": (160, 110, 50), "furnace_minecart": (110, 110, 110),
+             "hopper_minecart": (70, 70, 76), "tnt_minecart": (200, 50, 40), "command_block_minecart": (170, 120, 80)}
+    if n in carts:
+        return out(cart_icon(carts[n]))
+    if n == "bow":
+        return out(bow_icon())
+    if n.startswith("bow_pulling_"):
+        return out(bow_icon(int(n[-1])))
+    if n.startswith("crossbow"):
+        loaded = "arrow" if n.endswith("_arrow") else ("firework" if n.endswith("_firework") else None)
+        return out(bow_icon(cross=True, loaded=loaded))
+    if n == "arrow":
+        return out(arrow_icon())
+    if n == "spectral_arrow":
+        return out(arrow_icon((250, 220, 80), True, (250, 230, 120)))
+    if n == "tipped_arrow_base":
+        return out(arrow_icon(None))
+    if n == "tipped_arrow_head":
+        p = Pen(); p.poly([(11, 3), (15, 1), (13, 5)], LIGHT_GREY)
+        return out(p.done(False))
+    if n in ("firework_star", "firework_star_overlay"):
+        p = Pen()
+        if n.endswith("overlay"):
+            p.ell(6, 6, 10, 10, LIGHT_GREY)
+            return out(p.done(False))
+        p.poly([(8, 2), (10, 6), (14, 7), (11, 10), (12, 14), (8, 12), (4, 14), (5, 10), (2, 7), (6, 6)], (110, 110, 110))
+        return out(p.done())
+    if n == "firework_rocket":
+        p = Pen(); p.rect(6, 4, 10, 13, (200, 40, 40)); p.poly([(6, 4), (8, 1), (10, 4)], (230, 230, 230))
+        p.line([(8, 13), (8, 15)], (150, 150, 150))
+        return out(p.done())
+    misc = {}
+
+    def pen_draw(f):
+        p = Pen(); f(p); return p.done()
+
+    if n == "shears":
+        return out(pen_draw(lambda p: (p.line([(3, 3), (12, 12)], IRON, 1.5), p.line([(12, 3), (3, 12)], IRON, 1.5),
+                                       p.ell(1, 10, 5, 14, (180, 40, 40)), p.ell(10, 10, 14, 14, (180, 40, 40)))))
+    if n == "flint_and_steel":
+        return out(pen_draw(lambda p: (p.d.arc([2 * p.s, 3 * p.s, 10 * p.s, 11 * p.s], 90, 360, fill=rgba_t(IRON),
+                                                 width=max(1, int(p.s))), p.poly([(9, 9), (14, 8), (13, 14)], (64, 62, 64)))))
+    if n == "name_tag":
+        return out(pen_draw(lambda p: (p.poly([(2, 5), (11, 5), (14, 8), (11, 11), (2, 11)], (230, 220, 190)),
+                                       p.dot(11, 7.5, (60, 60, 60)), p.line([(3, 8), (9, 8)], (150, 140, 120)))))
+    if n == "lead":
+        return out(pen_draw(lambda p: (p.d.arc([2 * p.s, 2 * p.s, 14 * p.s, 14 * p.s], 0, 300, fill=rgba_t((150, 110, 70)),
+                                                 width=max(1, int(1.5 * p.s))),)))
+    if n == "saddle":
+        return out(pen_draw(lambda p: (p.ell(2, 4, 14, 12, (140, 80, 40)), p.rect(4, 11, 6, 15, (90, 90, 96)),
+                                       p.rect(10, 11, 12, 15, (90, 90, 96)))))
+    if n == "elytra" or n == "elytra_broken":
+        c = (150, 150, 180) if n == "elytra" else (110, 100, 110)
+        return out(pen_draw(lambda p: (p.poly([(7, 2), (2, 6), (3, 14), (7, 9)], c),
+                                       p.poly([(9, 2), (14, 6), (13, 14), (9, 9)], c))))
+    if n == "totem_of_undying":
+        return out(pen_draw(lambda p: (p.rect(5, 2, 11, 14, (240, 200, 60)), p.rect(2, 6, 14, 8, (240, 200, 60)),
+                                       p.dot(6, 4, (40, 160, 60)), p.dot(9, 4, (40, 160, 60)))))
+    if n == "trident":
+        return out(pen_draw(lambda p: (p.line([(2, 14), (12, 4)], (60, 120, 110), 1.5), p.line([(10, 2), (14, 6)], (90, 170, 160)),
+                                       p.line([(12, 4), (14, 1)], (90, 170, 160)), p.line([(12, 4), (15, 3)], (90, 170, 160)))))
+    if n == "mace":
+        return out(pen_draw(lambda p: (p.line([(3, 13), (10, 6)], (130, 90, 50), 1.5), p.ell(8, 1, 15, 8, (90, 90, 100)),
+                                       p.dot(11, 3, (200, 200, 210)))))
+    if n == "brush":
+        return out(pen_draw(lambda p: (p.line([(3, 13), (9, 7)], (130, 90, 50), 1.5), p.rect(9, 3, 14, 8, (230, 210, 160)))))
+    if n in ("spyglass", "spyglass_model"):
+        img = pen_draw(lambda p: (p.line([(3, 13), (12, 4)], (200, 120, 80), 2), p.ell(10, 2, 14, 6, (120, 200, 230))))
+        if n == "spyglass_model":
+            a = np.array(img); a[..., 3] = uvm(info, 16) if uvm(info, 16) is not None else a[..., 3]
+            rgb = shade((200, 120, 80), nz(16, rng) * 0.1)
+            a[..., :3] = np.clip(rgb, 0, 255)
+            img = Image.fromarray(a.astype(np.uint8), "RGBA")
+        return out(img)
+    if n == "goat_horn":
+        return out(pen_draw(lambda p: p.poly([(2, 13), (5, 7), (10, 3), (14, 2), (11, 5), (7, 10), (5, 14)], (200, 190, 170))))
+    if n in ("trial_key", "ominous_trial_key"):
+        c = (200, 170, 90) if n == "trial_key" else (90, 170, 220)
+        return out(pen_draw(lambda p: (p.ell(2, 2, 8, 8, c), p.line([(7, 7), (14, 14)], c, 1.5),
+                                       p.line([(11, 11), (13, 9)], c))))
+    if n == "armor_stand":
+        return out(pen_draw(lambda p: (p.rect(7, 1, 9, 14, (164, 132, 80)), p.rect(3, 4, 13, 5, (164, 132, 80)),
+                                       p.rect(4, 14, 12, 15, (130, 130, 130)))))
+    if n == "painting":
+        return out(pen_draw(lambda p: (p.rect(1, 2, 15, 14, (150, 110, 70)), p.rect(2, 3, 14, 13, (110, 170, 220)),
+                                       p.poly([(2, 13), (7, 7), (11, 13)], (80, 140, 60)), p.ell(10, 4, 13, 7, (250, 220, 80)))))
+    if n in ("item_frame", "glow_item_frame"):
+        c = (140, 110, 80) if n == "item_frame" else (90, 190, 180)
+        return out(pen_draw(lambda p: (p.rect(1, 1, 15, 15, c), p.rect(3, 3, 13, 13, (110, 80, 50)))))
+    if n == "end_crystal":
+        return out(pen_draw(lambda p: (p.rect(2, 12, 14, 15, (80, 70, 80)), p.poly([(8, 1), (13, 6), (8, 11), (3, 6)], (230, 180, 240)),
+                                       p.poly([(8, 3), (11, 6), (8, 9), (5, 6)], (200, 60, 220)))))
+    if n in ("barrier", "structure_void"):
+        c = (220, 40, 40) if n == "barrier" else (160, 160, 240)
+        return out(pen_draw(lambda p: (p.d.ellipse([2 * p.s, 2 * p.s, 14 * p.s, 14 * p.s], outline=rgba_t(c),
+                                                     width=max(1, int(1.5 * p.s))),
+                                       p.line([(4, 12), (12, 4)], c, 1.5))))
+    blockish = {  # block items drawn as small icons
+        "campfire": ((130, 90, 50), (250, 150, 40)), "soul_campfire": ((130, 90, 50), (100, 220, 236)),
+        "lantern": (DARK_IRON, (255, 206, 110)), "soul_lantern": (DARK_IRON, (130, 230, 236)),
+        "copper_lantern": (COPPER_STAGES[""], (255, 206, 120)), "exposed_copper_lantern": (COPPER_STAGES["exposed_"], (255, 206, 120)),
+        "weathered_copper_lantern": (COPPER_STAGES["weathered_"], (255, 206, 120)),
+        "oxidized_copper_lantern": (COPPER_STAGES["oxidized_"], (255, 206, 120)),
+        "brewing_stand": ((110, 106, 102), (200, 160, 60)), "cauldron": ((70, 70, 76), (50, 50, 56)),
+        "hopper": ((70, 70, 76), (50, 50, 56)), "comparator": ((160, 158, 154), (220, 40, 30)),
+        "repeater": ((160, 158, 154), (220, 40, 30)), "bell": (GOLD, (200, 160, 40)),
+        "flower_pot": ((150, 80, 56), (120, 60, 40)), "sniffer_egg": ((156, 60, 50), (80, 140, 110)),
+        "turtle_egg": ((232, 228, 200), (120, 170, 90)),
+    }
+    if n in blockish:
+        a, b = blockish[n]
+        if n.endswith("lantern"):
+            return out(pen_draw(lambda p: (p.rect(5, 4, 11, 14, a), p.rect(6, 6, 10, 12, b), p.rect(6, 1, 10, 4, a))))
+        if "campfire" in n:
+            return out(pen_draw(lambda p: (p.rect(1, 11, 15, 14, a), p.line([(2, 10), (14, 14)], darken(a, 0.3), 1.5),
+                                           p.poly([(5, 11), (8, 3), (11, 11)], b))))
+        if n.endswith("egg"):
+            return out(egg_icon(a, b, rng))
+        return out(pen_draw(lambda p: (p.rect(3, 5, 13, 14, a), p.rect(4, 6, 12, 8, b))))
+    if n.endswith("_chain") or n == "iron_chain":
+        c = DARK_IRON if n.startswith("iron") else copper_of(n)
+        return out(pen_draw(lambda p: [p.rect(7, y, 9, y + 3, c) for y in (1, 5, 9, 13)]))
+    plantish = {"bamboo": (120, 160, 50), "kelp": (60, 120, 40), "seagrass": (60, 140, 50), "sugar_cane": (140, 190, 90),
+                "nether_sprouts": (30, 160, 150), "sea_pickle": (110, 130, 40), "mangrove_propagule": (100, 150, 60),
+                "pink_petals": (240, 170, 200), "wildflowers": (240, 220, 90), "leaf_litter": (150, 110, 50),
+                "firefly_bush": (80, 110, 40), "pitcher_plant": (90, 140, 200), "pointed_dripstone": (134, 108, 92),
+                "sulfur_spike": (214, 200, 70), "icicle": (190, 220, 246), "ice_crystal": (200, 230, 255),
+                "resin_clump": (230, 120, 40)}
+    if n in plantish:
+        c = plantish[n]
+        if n in ("pointed_dripstone", "sulfur_spike", "icicle", "ice_crystal"):
+            return out(pen_draw(lambda p: p.poly([(5, 1), (11, 1), (8, 15)], c)))
+        return out(pen_draw(lambda p: [p.line([(x, 15), (x + rng.random() * 2 - 1, 3 + rng.random() * 4)], c, 1.2)
+                                       for x in (5, 8, 11)]))
+    return None
+
+
 # =========================================================== pack styles
 
 STYLES = {
@@ -1709,10 +3440,12 @@ ANIMATED = {  # name: (frames, frametime, scale of one frame vs the block)
 
 
 def block_texture(pack, name, st, info):
-    maker = classify(name)
+    maker = classify(name) or classify2(name, info)
     if maker is None:
         return None
     R = st["res"]
+    if isinstance(maker, tuple) and maker[0] == "anim":
+        return fire_anim(name, R, np.random.default_rng(seed(pack, name)), maker[1])
     if name in ANIMATED:
         frames, ft, scale = ANIMATED[name]
         R2 = min(R, 32) * scale
@@ -1923,6 +3656,16 @@ def build(index, out):
             if n in items:
                 files[f"textures/item/{n}.png"] = png(simple_item("dye", c))
                 done_items += 1
+        irng = np.random.default_rng(seed(pack, "items"))
+        for n in sorted(items):
+            rel = f"textures/item/{n}.png"
+            if rel in files:
+                continue
+            got = item2(n, tex["item/" + n + ".png"], irng)
+            if got:
+                for r, img in got.items():
+                    files[r] = png(img)
+                done_items += 1
         sky = 0
         if "environment/celestial/sun.png" in tex:
             files["textures/environment/celestial/sun.png"] = png(to_img(sun_img(32), None))
@@ -1966,11 +3709,11 @@ def coverage_md(index, report, counts, nb, ni, total):
         lines.append(f"| {pack} | {r['blocks']} of {nb} | {r['items']} of {ni} | {r['sky']} | {r['bytes'] // 1024} KB |")
     lines += [
         "",
-        "Not drawn yet: mobs and other entities, most items, particles, paintings, menus and",
-        "inventories (Dark UI only restyles buttons, sliders, text boxes, the hotbar and menu",
-        "backgrounds), and block textures whose shape matters, such as rails, torches, redstone parts,",
-        "beds, signs and most plants with special models. Blocks that use those textures keep the",
-        "game's look.",
+        "Blocks and items are drawn from the name of each texture. For blocks that show only part of",
+        "their texture (beds, candles, lanterns, signs, workstations), the packs fill exactly the parts",
+        "the game's models use, read from the model files. Not drawn yet: mobs and other entities,",
+        "menus and inventories (Dark UI only restyles buttons, sliders, text boxes, the hotbar and menu",
+        "backgrounds), particles, paintings, effect icons and fonts. Those keep the game's look.",
         "",
         "| Folder | Textures in the game |",
         "|---|---|",
