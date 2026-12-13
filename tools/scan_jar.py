@@ -6,7 +6,8 @@ model files, not the pictures). No pixels are copied; the packs are drawn from
 scratch. For mob and other entity textures, whose layout lives in the game's
 code, and for menus, the scan keeps the rectangles of the texture that are not
 empty, where menu backgrounds put their sunken slots and boxes, and how menu
-pieces stretch, so the drawings can fill the same places.
+pieces stretch, so the drawings can fill the same places. For armour trims it keeps
+the few key colours the game swaps for each trim material.
 Usage: python3 -I tools/scan_jar.py <version> <out.json>
 """
 import hashlib, io, json, sys, urllib.request, zipfile
@@ -163,7 +164,7 @@ with zipfile.ZipFile(io.BytesIO(jar)) as z:
             hist = a.histogram()
             clear = hist[0] / float(w * h)
         index[rel] = {"w": w, "h": h, "frames": frames, "clear": round(clear, 3)}
-        if rel.startswith(("entity/", "gui/")) and w <= 512 and h <= 512:
+        if rel.startswith(("entity/", "gui/", "trims/")) and w <= 512 and h <= 512:
             index[rel]["rects"], index[rel]["soft"] = shape(im)
         if n + ".mcmeta" in names:
             meta = json.loads(z.read(n + ".mcmeta"))
@@ -233,7 +234,38 @@ for rel, rects in uses.items():
     if rel in index:
         index[rel]["uv"] = rects
 
-json.dump({"version": VERSION, "pack_format_hint": version.get("pack_version"), "textures": index},
+# Paletted textures (armour trims): which atlas recolours which textures, and the few
+# key colours of each palette key, so a drawing can use the colours the game swaps.
+palettes = {}
+with zipfile.ZipFile(io.BytesIO(jar)) as z:
+    names = sorted(z.namelist())
+    for n in names:
+        if not (n.startswith("assets/minecraft/atlases/") and n.endswith(".json")):
+            continue
+        try:
+            atlas = json.loads(z.read(n))
+        except Exception:
+            continue
+        for src in atlas.get("sources", []):
+            key = src.get("palette_key")
+            if not key:
+                continue
+            key = key.split(":")[-1]
+            colours = []
+            for kp in ("assets/minecraft/textures/" + key + ".png",):
+                if kp in names:
+                    im = Image.open(io.BytesIO(z.read(kp))).convert("RGBA")
+                    for c in im.getdata():
+                        if c[3] and list(c[:3]) not in colours:
+                            colours.append(list(c[:3]))
+            palettes.setdefault(n.split("/")[-1][:-5], []).append({
+                "key": key, "key_colours": colours,
+                "textures": [t.split(":")[-1] for t in src.get("textures", [])],
+                "permutations": sorted(src.get("permutations", {}))})
+    extra = [n for n in names if ("trim" in n or "palette" in n) and not n.endswith(".class")]
+
+json.dump({"version": VERSION, "pack_format_hint": version.get("pack_version"), "textures": index,
+           "palettes": palettes, "trim_files": extra[:300]},
           open(OUT, "w"), indent=0)
 by_dir = {}
 for rel in index:
