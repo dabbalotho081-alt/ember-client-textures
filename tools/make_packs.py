@@ -3378,6 +3378,385 @@ def item2(n, info, rng):
     return None
 
 
+# =========================================================== third pass: particles, paintings, effects, sky, maps
+#
+# Particles the game colours itself (smoke, spells, notes, drips, splashes) are drawn in
+# white or grey so the game's tint shows. Paintings are Ember's own landscapes.
+
+TINTED_PARTICLES = ("generic_", "effect_", "glitter_", "spell_", "note", "drip_", "splash_", "explosion_",
+                    "big_smoke_", "leaf_", "bubble_white", "flash", "glint", "glow", "dust_plume", "sweep_")
+
+
+def canvas(w, h):
+    return Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+
+def frame_index(name):
+    tail = name.rsplit("_", 1)[-1]
+    return int(tail) if tail.isdigit() else 0
+
+
+def particle_img(name, w, h, rng, frames_total):
+    img = canvas(w, h)
+    d = ImageDraw.Draw(img)
+    k = frame_index(name)
+    t = k / max(1, frames_total - 1)
+    tinted = name.startswith(TINTED_PARTICLES)
+    white = (240, 240, 240, 255)
+    cx, cy = (w - 1) / 2, (h - 1) / 2
+    R = min(w, h) / 2
+
+    def disc(r, c):
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=c)
+
+    if name.startswith(("generic_", "big_smoke_", "explosion_", "noxious_gas_", "geyser_poof_", "dust_plume",
+                        "geyser_plume_", "geyser_base_", "poof", "cloud", "campfire_cosy", "campfire_signal")):
+        grey = white if tinted else (150, 150, 150, 230)
+        r = R * (0.9 - 0.55 * t) if not name.startswith("explosion_") else R * (0.4 + 0.55 * t)
+        for _ in range(5):
+            ox, oy = (rng.random() - 0.5) * r * 0.8, (rng.random() - 0.5) * r * 0.8
+            rr = r * (0.45 + rng.random() * 0.35)
+            d.ellipse([cx + ox - rr, cy + oy - rr, cx + ox + rr, cy + oy + rr], fill=grey)
+    elif name.startswith(("effect_", "glitter_", "spell_", "glint", "glow", "flash", "enchanted_hit", "critical_hit",
+                          "firefly", "spark", "end_rod", "trial_omen", "raid_omen", "ominous", "infested")):
+        c = white if tinted or name.startswith(("effect_", "glitter_", "spell_")) else {
+            "enchanted_hit": (150, 220, 255, 255), "critical_hit": (250, 250, 250, 255), "firefly": (250, 240, 120, 255),
+            "trial_omen": (90, 200, 255, 255), "raid_omen": (180, 40, 60, 255), "ominous_spawning": (90, 200, 255, 255),
+            "infested": (110, 110, 110, 255)}.get(name.split("_spawning")[0] if name.startswith("ominous") else name,
+                                                   (250, 250, 250, 255))
+        arm = max(1, R * (1.0 - 0.6 * t))
+        d.line([cx - arm, cy, cx + arm, cy], fill=c)
+        d.line([cx, cy - arm, cx, cy + arm], fill=c)
+        if name.startswith(("flash",)):
+            disc(R * 0.9, (255, 255, 255, 200))
+    elif name.startswith(("heart", "goldheart")):
+        c = (220, 30, 50, 255) if name.startswith("heart") else (250, 200, 60, 255)
+        d.polygon([(cx, h - 1), (0, cy - 0.5), (0, 1), (cx * 0.55, 0), (cx, 1.5), (cx * 1.45, 0), (w - 1, 1),
+                   (w - 1, cy - 0.5)], fill=c)
+    elif name.startswith("angry"):
+        c = (40, 40, 40, 255)
+        d.line([1, 1, w - 2, h - 2], fill=c, width=2)
+        d.line([w - 2, 1, 1, h - 2], fill=c, width=2)
+    elif name.startswith("note"):
+        d.ellipse([1, h - 4, 4, h - 1], fill=white)
+        d.line([4, 1, 4, h - 3], fill=white)
+        d.line([4, 1, w - 2, 2], fill=white)
+    elif name.startswith(("bubble",)):
+        if name.startswith("bubble_pop"):
+            for a in range(0, 360, 60):
+                r = R * (0.4 + 0.5 * t)
+                x, y = cx + r * math.cos(math.radians(a)), cy + r * math.sin(math.radians(a))
+                d.point((x, y), fill=(200, 220, 255, 255))
+        else:
+            c = white if name == "bubble_white" else (190, 220, 255, 255)
+            d.ellipse([1, 1, w - 2, h - 2], outline=c)
+            d.point((2, 2), fill=(255, 255, 255, 255))
+    elif name.startswith(("drip_", "splash_", "rain")):
+        d.ellipse([cx - 1.5, cy - 1, cx + 1.5, cy + 2.5], fill=white)
+        if name == "drip_hang":
+            d.line([cx, 0, cx, cy], fill=white)
+    elif name.startswith(("flame", "soul_fire_flame", "copper_fire_flame", "small_flame", "lava")):
+        c = {"soul_fire_flame": (90, 220, 236), "copper_fire_flame": (110, 230, 140)}.get(name, (255, 170, 40))
+        d.polygon([(cx, 0), (w - 2, h - 2), (1, h - 2)], fill=tuple(c) + (255,))
+        d.polygon([(cx, h * 0.4), (cx + 1.5, h - 2), (cx - 1.5, h - 2)], fill=(255, 240, 160, 255))
+    elif name.startswith(("leaf_", "cherry_", "pale_oak_", "orange_poplar_", "red_poplar_", "petal")):
+        c = {"cherry": (240, 170, 200), "pale": (200, 200, 190), "orange": (240, 140, 40),
+             "red": (200, 50, 40)}.get(name.split("_")[0], (230, 230, 230))
+        for y in range(h):
+            for x in range(w):
+                if abs(x - cx) + abs(y - cy) <= R * (0.7 + 0.3 * rng.random()):
+                    img.putpixel((x, y), tuple(int(v) for v in lighten(c, rng.random() * 0.15)) + (255,))
+    elif name.startswith(("sga_",)):
+        for _ in range(3):
+            x0, y0 = rng.integers(0, w), rng.integers(0, h)
+            x1, y1 = rng.integers(0, w), rng.integers(0, h)
+            d.line([x0, y0, x1, y1], fill=white)
+    elif name.startswith(("sculk_soul", "soul")):
+        r = R * (0.8 - 0.3 * t)
+        d.ellipse([cx - r, cy - r, cx + r, cy + r * 0.6], fill=(120, 230, 236, 230))
+        d.point((cx - 1, cy - 1), fill=(10, 40, 50, 255)); d.point((cx + 1, cy - 1), fill=(10, 40, 50, 255))
+    elif name.startswith(("sculk_charge", "shriek", "sonic_boom", "vibration", "gust", "sweep_", "wind")):
+        c = {"sculk": (40, 200, 220, 255), "shriek": (40, 200, 220, 255), "sonic": (60, 220, 240, 255),
+             "vibration": (60, 220, 240, 255), "gust": (230, 236, 255, 230), "wind": (230, 236, 255, 230)}.get(
+            name.split("_")[0], white)
+        r = R * (0.3 + 0.65 * t)
+        d.arc([cx - r, cy - r, cx + r, cy + r], 200, 340, fill=c, width=max(1, int(R / 6)))
+    elif name.startswith(("damage",)):
+        d.polygon([(cx, 0), (w - 1, cy), (cx, h - 1), (0, cy)], fill=(200, 30, 30, 255))
+    elif name.startswith(("snowflake", "freezing_")):
+        c = (240, 250, 255, 255)
+        d.line([cx, 0, cx, h - 1], fill=c); d.line([0, cy, w - 1, cy], fill=c)
+        d.point((1, 1), fill=c); d.point((w - 2, h - 2), fill=c)
+    elif name.startswith(("nautilus",)):
+        d.ellipse([1, 1, w - 2, h - 2], fill=(60, 140, 200, 255))
+        d.ellipse([3, 3, w - 4, h - 4], fill=(150, 220, 240, 255))
+    elif name.startswith(("vault_connection", "trial_spawner_detection", "pale_oak", "egg_crack", "copper")):
+        disc(R * 0.6, (240, 200, 120, 255))
+    else:
+        disc(R * 0.6 * (1 - 0.4 * t), white if tinted else (220, 220, 220, 255))
+    return img
+
+
+def painting_img(name, w, h, rng):
+    """A small landscape or abstract picture, different for every painting."""
+    xx = np.arange(w)[None, :] / max(1, w - 1)
+    yy = np.arange(h)[:, None] / max(1, h - 1)
+    hue = rng.random()
+    sky_top = np.array(colorsys_rgb(hue, 0.45, 0.95))
+    sky_low = np.array(colorsys_rgb((hue + 0.08) % 1, 0.35, 1.0))
+    img = sky_top[None, None, :] * (1 - yy[..., None]) + sky_low[None, None, :] * yy[..., None]
+    img = np.broadcast_to(img, (h, w, 3)).copy()
+    if name in ("void", "end", "endboss", "orb", "earth", "fire", "water", "wind"):
+        c = {"fire": (220, 80, 30), "water": (40, 110, 200), "wind": (200, 220, 230), "earth": (110, 150, 60),
+             "orb": (140, 60, 200), "void": (20, 20, 40), "endboss": (60, 30, 80)}.get(name, (90, 90, 120))
+        n = fbm(max(w, h), 4, 4, rng)[:h, :w]
+        img = np.array(c)[None, None, :] * (0.6 + 0.6 * n[..., None])
+        r = np.sqrt((xx - 0.5) ** 2 + (yy - 0.5) ** 2)
+        img = img * (1.15 - 0.6 * r[..., None])
+    else:
+        # sun
+        sx, sy = 0.2 + rng.random() * 0.6, 0.15 + rng.random() * 0.2
+        sun = np.sqrt(((xx - sx) * w) ** 2 + ((yy - sy) * h) ** 2) < max(1.5, min(w, h) * 0.08)
+        img[sun] = (250, 230, 150)
+        # hills in two layers
+        for layer, (base_y, col) in enumerate(((0.55, colorsys_rgb((hue + 0.3) % 1, 0.4, 0.55)),
+                                                 (0.72, colorsys_rgb((hue + 0.33) % 1, 0.55, 0.40)))):
+            prof = base_y + 0.12 * np.sin(np.arange(w) / max(1, w) * math.tau * (1 + rng.random() * 2) + rng.random() * 6)
+            prof += 0.05 * (fbm(max(w, 16), 4, 3, rng)[0, :w] - 0.5)
+            m = yy >= prof[None, :]
+            img[m] = (np.array(col)[None, None, :] * (0.9 + 0.2 * rng.random((h, w, 1))))[m]
+        # a tree or a figure
+        tx = int(w * (0.2 + rng.random() * 0.6))
+        ty = int(h * 0.62)
+        if 0 <= tx < w:
+            img[max(0, ty - h // 6):ty + h // 10, tx:tx + max(1, w // 32)] = (80, 56, 34)
+            r = max(1, min(w, h) // 10)
+            cyy, cxx = np.ogrid[:h, :w]
+            m = (cxx - tx) ** 2 + (cyy - (ty - h // 6)) ** 2 <= r * r
+            img[m] = colorsys_rgb((hue + 0.32) % 1, 0.6, 0.35)
+    # frame-like darker edge and a painterly grain
+    img = img * (0.92 + 0.16 * rng.random((h, w, 1)))
+    img[0, :] *= 0.7; img[-1, :] *= 0.7; img[:, 0] *= 0.7; img[:, -1] *= 0.7
+    return to_img(img, None)
+
+
+def colorsys_rgb(hh, s, v):
+    import colorsys
+    r, g, b = colorsys.hsv_to_rgb(hh, s, v)
+    return (r * 255, g * 255, b * 255)
+
+
+EFFECTS = {  # symbol, colour
+    "absorption": ("heart", (250, 200, 60)), "bad_omen": ("skull", (60, 40, 60)), "blindness": ("eye_x", (40, 40, 40)),
+    "breath_of_the_nautilus": ("bubble", (60, 140, 200)), "conduit_power": ("ring", (60, 180, 200)),
+    "darkness": ("eye_x", (20, 30, 40)), "dolphins_grace": ("wave", (80, 140, 220)),
+    "fire_resistance": ("flame", (230, 120, 40)), "freezing": ("flake", (180, 230, 250)),
+    "glowing": ("ring", (250, 240, 160)), "haste": ("pick", (230, 200, 60)), "health_boost": ("heart", (240, 100, 60)),
+    "hero_of_the_village": ("star", (80, 200, 80)), "hunger": ("drum", (110, 130, 60)),
+    "infested": ("dots", (120, 120, 120)), "instant_damage": ("heart_x", (130, 30, 40)),
+    "instant_health": ("heart", (240, 40, 60)), "invisibility": ("eye", (190, 200, 220)),
+    "jump_boost": ("arrow_up", (60, 220, 120)), "levitation": ("arrow_up", (210, 240, 250)),
+    "luck": ("clover", (60, 160, 50)), "mining_fatigue": ("pick", (80, 90, 100)), "nausea": ("swirl", (90, 130, 50)),
+    "night_vision": ("eye", (40, 80, 230)), "oozing": ("drop", (110, 200, 90)), "poison": ("drop", (90, 150, 40)),
+    "raid_omen": ("skull", (160, 30, 50)), "regeneration": ("heart", (230, 120, 190)),
+    "resistance": ("shield", (150, 70, 70)), "saturation": ("drum", (240, 180, 60)),
+    "slow_falling": ("feather", (240, 240, 220)), "slowness": ("arrow_down", (90, 110, 140)),
+    "speed": ("arrow_right", (120, 200, 240)), "strength": ("sword", (200, 50, 40)),
+    "trial_omen": ("skull", (60, 170, 200)), "unluck": ("clover_x", (120, 140, 60)),
+    "water_breathing": ("bubble", (50, 100, 220)), "weakness": ("sword_x", (80, 90, 80)),
+    "weaving": ("web", (220, 220, 220)), "wind_charged": ("swirl", (200, 210, 240)), "wither": ("skull", (40, 40, 40)),
+}
+
+
+def effect_icon(name):
+    sym, c = EFFECTS.get(name, ("ring", (200, 200, 200)))
+    p = Pen()
+    lt, dk = lighten(c, 0.35), darken(c, 0.35)
+    if sym in ("heart", "heart_x"):
+        p.poly([(8, 14), (2, 8), (2, 4), (5, 2), (8, 4), (11, 2), (14, 4), (14, 8)], c)
+        p.dot(4, 4, lt)
+        if sym == "heart_x":
+            p.line([(5, 5), (11, 11)], dk); p.line([(11, 5), (5, 11)], dk)
+    elif sym == "skull":
+        p.ell(3, 2, 13, 12, c); p.rect(5, 11, 11, 14, c)
+        p.rect(5, 6, 7, 8, (230, 230, 230)); p.rect(9, 6, 11, 8, (230, 230, 230))
+    elif sym in ("eye", "eye_x"):
+        p.ell(1, 4, 15, 12, (240, 240, 240)); p.ell(5, 5, 11, 11, c); p.ell(7, 7, 9, 9, (10, 10, 10))
+        if sym == "eye_x":
+            p.line([(2, 2), (14, 14)], (200, 30, 30))
+    elif sym == "bubble":
+        for (x, y, r) in ((4, 9, 3), (10, 5, 2.5), (11, 11, 2)):
+            p.ell(x - r, y - r, x + r, y + r, c); p.dot(x - 1, y - 1, lt)
+    elif sym == "ring":
+        p.d.ellipse([2 * p.s, 2 * p.s, 14 * p.s - 1, 14 * p.s - 1], outline=rgba_t(c), width=max(1, int(2 * p.s)))
+    elif sym == "wave":
+        p.line([(1, 9), (4, 6), (8, 9), (12, 6), (15, 9)], c, 2)
+    elif sym == "flame":
+        p.poly([(8, 1), (13, 9), (11, 14), (5, 14), (3, 9)], c); p.poly([(8, 7), (10, 12), (6, 12)], (250, 230, 120))
+    elif sym == "flake":
+        p.line([(8, 1), (8, 15)], c); p.line([(2, 4), (14, 12)], c); p.line([(2, 12), (14, 4)], c)
+    elif sym == "pick":
+        p.line([(3, 14), (11, 6)], (130, 90, 50), 1.5); p.line([(4, 3), (9, 2), (14, 7), (13, 12)], c, 2)
+    elif sym == "star":
+        p.poly([(8, 1), (10, 6), (15, 7), (11, 10), (12, 15), (8, 12), (4, 15), (5, 10), (1, 7), (6, 6)], c)
+    elif sym == "drum":
+        p.ell(3, 3, 13, 13, c); p.line([(4, 12), (12, 4)], dk)
+    elif sym == "dots":
+        for (x, y) in ((4, 4), (10, 5), (6, 10), (11, 11)):
+            p.ell(x, y, x + 3, y + 3, c)
+    elif sym in ("arrow_up", "arrow_down", "arrow_right"):
+        pts = [(8, 1), (14, 8), (10, 8), (10, 15), (6, 15), (6, 8), (2, 8)]
+        if sym == "arrow_down":
+            pts = [(x, 16 - y) for x, y in pts]
+        if sym == "arrow_right":
+            pts = [(16 - y, x) for x, y in pts]
+        p.poly(pts, c)
+    elif sym in ("clover", "clover_x"):
+        for (x, y) in ((5, 3), (9, 3), (5, 7), (9, 7)):
+            p.ell(x - 1, y - 1, x + 4, y + 4, c)
+        p.line([(8, 10), (9, 15)], dk)
+        if sym == "clover_x":
+            p.line([(2, 2), (14, 14)], (200, 30, 30))
+    elif sym == "swirl":
+        for r in (6, 4, 2):
+            p.d.arc([(8 - r) * p.s, (8 - r) * p.s, (8 + r) * p.s, (8 + r) * p.s], r * 40, r * 40 + 260, fill=rgba_t(c))
+    elif sym == "drop":
+        p.poly([(8, 1), (13, 9), (11, 14), (5, 14), (3, 9)], c); p.dot(6, 9, lt)
+    elif sym == "shield":
+        p.poly([(2, 2), (14, 2), (14, 8), (8, 15), (2, 8)], c); p.line([(8, 3), (8, 13)], lt)
+    elif sym == "feather":
+        p.line([(3, 14), (13, 2)], (180, 180, 180)); p.poly([(5, 11), (12, 2), (14, 4), (7, 13)], c)
+    elif sym in ("sword", "sword_x"):
+        p.line([(3, 13), (13, 3)], (220, 220, 226), 2); p.line([(3, 9), (7, 13)], (130, 90, 50), 1.5)
+        p.ell(1, 12, 5, 16, c)
+        if sym == "sword_x":
+            p.line([(2, 2), (14, 14)], c)
+    elif sym == "web":
+        p.line([(1, 1), (15, 15)], c); p.line([(15, 1), (1, 15)], c); p.line([(8, 1), (8, 15)], c)
+        p.d.ellipse([4 * p.s, 4 * p.s, 12 * p.s, 12 * p.s], outline=rgba_t(c))
+    img = outlined(p.img)
+    out = canvas(18, 18)
+    out.alpha_composite(img, (1, 1))
+    return out
+
+
+def map_decoration(name):
+    p = Pen(8)
+    s = 0.5  # Pen works in 16 units; this canvas is 8 px
+
+    def poly(pts, c):
+        p.poly(pts, c)
+    if name.endswith("_banner"):
+        d, c = dye_of(name)
+        p.rect(3, 1, 4, 15, (90, 70, 50)); p.rect(4, 2, 13, 10, c)
+    elif name in ("player", "player_off_map", "player_off_limits", "frame"):
+        c = {"player": (250, 250, 250), "player_off_map": (250, 250, 250), "player_off_limits": (250, 250, 250),
+             "frame": (60, 200, 60)}[name]
+        if name == "player":
+            poly([(8, 1), (14, 15), (8, 11), (2, 15)], c)
+        else:
+            p.ell(3, 3, 13, 13, c if name != "player_off_limits" else (220, 220, 220))
+    elif name in ("red_marker", "blue_marker", "target_point"):
+        c = {"red_marker": (220, 30, 30), "blue_marker": (40, 80, 220), "target_point": (220, 30, 30)}[name]
+        poly([(8, 2), (14, 14), (2, 14)], c)
+    elif name in ("red_x", "target_x"):
+        p.line([(2, 2), (14, 14)], (200, 30, 30), 3); p.line([(14, 2), (2, 14)], (200, 30, 30), 3)
+    else:
+        h = int(hashlib.sha256(name.encode()).hexdigest()[:6], 16)
+        c = (80 + h % 150, 60 + (h >> 8) % 150, 40 + (h >> 16) % 150)
+        poly([(2, 8), (8, 2), (14, 8)], darken(c, 0.3))
+        p.rect(3, 8, 13, 14, c)
+        p.rect(7, 10, 9, 14, (40, 30, 20))
+    return p.img
+
+
+def colormap(kind):
+    yy, xx = np.mgrid[0:256, 0:256] / 255.0
+    temp = 1 - xx
+    wet = np.clip((1 - yy) / np.maximum(temp, 1e-3), 0, 1)
+    if kind == "grass":
+        hot_wet, hot_dry, cold = (70, 170, 60), (190, 180, 80), (110, 160, 130)
+    elif kind == "foliage":
+        hot_wet, hot_dry, cold = (40, 140, 40), (170, 160, 60), (90, 130, 100)
+    else:
+        hot_wet, hot_dry, cold = (150, 120, 70), (190, 160, 100), (140, 130, 110)
+    hot = np.array(hot_dry)[None, None, :] * (1 - wet[..., None]) + np.array(hot_wet)[None, None, :] * wet[..., None]
+    rgb = hot * temp[..., None] + np.array(cold)[None, None, :] * (1 - temp[..., None])
+    return to_img(rgb, None)
+
+
+def misc_textures(tex, rng):
+    """Everything in the third pass: returns {path under textures/: png bytes} and counts by folder."""
+    files, counts = {}, {}
+
+    def add(rel, img, folder):
+        files["textures/" + rel] = png(img)
+        counts[folder] = counts.get(folder, 0) + 1
+
+    parts = [k for k in tex if k.startswith("particle/")]
+    groups = {}
+    for k in parts:
+        base = k[9:-4]
+        root = base.rsplit("_", 1)[0] if base.rsplit("_", 1)[-1].isdigit() else base
+        groups[root] = groups.get(root, 0) + 1
+    for k in sorted(parts):
+        info = tex[k]
+        name = k[9:-4]
+        root = name.rsplit("_", 1)[0] if name.rsplit("_", 1)[-1].isdigit() else name
+        w, h = info["w"], info["h"] // max(1, info.get("frames", 1))
+        add(k, particle_img(name, w, h, np.random.default_rng(seed("particle", name)), groups[root]), "particle")
+    for k in sorted(t for t in tex if t.startswith("painting/")):
+        info = tex[k]
+        name = k[9:-4]
+        if name == "back":
+            img = to_img(p_planks(16, np.random.default_rng(1), WOODS["oak"][0], 0.6), None)
+        else:
+            img = painting_img(name, info["w"], info["h"], np.random.default_rng(seed("painting", name)))
+        add(k, img, "painting")
+    for k in sorted(t for t in tex if t.startswith("mob_effect/")):
+        add(k, effect_icon(k[11:-4]), "mob_effect")
+    for k in sorted(t for t in tex if t.startswith("map/decorations/")):
+        add(k, map_decoration(k[16:-4]), "map")
+    if "map/map_background.png" in tex:
+        bg = to_img(p_grain(64, rng, PAPER, 0.8), None)
+        bg = Image.fromarray(np.array(bg), "RGBA")
+        d = ImageDraw.Draw(bg); d.rectangle([0, 0, 63, 63], outline=(150, 120, 80, 255), width=2)
+        add("map/map_background.png", bg, "map")
+    if "map/map_background_checkerboard.png" in tex:
+        cb = np.where(((np.arange(128)[:, None] // 8 + np.arange(128)[None, :] // 8) % 2)[..., None] == 0,
+                      np.array(PAPER), np.array(darken(PAPER, 0.08)))
+        add("map/map_background_checkerboard.png", to_img(cb, None), "map")
+    for kind in ("grass", "foliage", "dry_foliage"):
+        if f"colormap/{kind}.png" in tex:
+            add(f"colormap/{kind}.png", colormap(kind), "colormap")
+    env = {}
+    if "environment/clouds.png" in tex:
+        m = (fbm(256, 16, 3, rng) > 0.55)
+        a = np.where(m, 230.0, 0.0)
+        env["environment/clouds.png"] = to_img(fill(256, (255, 255, 255)), a)
+    if "environment/rain.png" in tex:
+        a = np.zeros((256, 64))
+        for _ in range(90):
+            x, y = rng.integers(0, 64), rng.integers(0, 256)
+            a[y:y + 6, x] = 160
+        env["environment/rain.png"] = Image.fromarray(np.dstack([np.full((256, 64, 3), 200), a]).astype(np.uint8), "RGBA")
+    if "environment/snow.png" in tex:
+        a = np.zeros((256, 64))
+        for _ in range(160):
+            x, y = rng.integers(0, 63), rng.integers(0, 255)
+            a[y:y + 2, x:x + 2] = 230
+        env["environment/snow.png"] = Image.fromarray(np.dstack([np.full((256, 64, 3), 250), a]).astype(np.uint8), "RGBA")
+    if "environment/end_sky.png" in tex:
+        env["environment/end_sky.png"] = to_img(shade((40, 26, 50), nz(128, rng) * 0.35), None)
+    if "environment/celestial/end_flash.png" in tex:
+        yy, xx = np.mgrid[0:64, 0:64]
+        r = np.sqrt((xx - 31.5) ** 2 + (yy - 31.5) ** 2) / 32
+        env["environment/celestial/end_flash.png"] = to_img(fill(64, (240, 220, 255)), np.clip(1 - r, 0, 1) * 255)
+    for rel, img in env.items():
+        add(rel, img, "environment")
+    return files, counts
+
+
 # =========================================================== pack styles
 
 STYLES = {
@@ -3674,6 +4053,9 @@ def build(index, out):
             if f"environment/celestial/moon/{m}.png" in tex:
                 files[f"textures/environment/celestial/moon/{m}.png"] = png(to_img(moon_img(32, i), None))
                 sky += 1
+        mfiles, mcounts = misc_textures(tex, np.random.default_rng(seed(pack, "misc")))
+        for rel, data in mfiles.items():
+            files.setdefault(rel, data)
         files.update(extras(pack, np.random.default_rng(seed(pack, "extras"))))
         kind, desc = DESCRIPTIONS[pack]
         path = os.path.join(out, pack.replace(" ", "-") + ".zip")
@@ -3683,7 +4065,8 @@ def build(index, out):
             z.writestr("pack.png", png(icon(kind)))
             for rel, data in sorted(files.items()):
                 z.writestr("assets/minecraft/" + rel, data)
-        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky,
+        report[pack] = {"blocks": done_blocks, "items": done_items, "sky": sky, "other": mcounts,
+                        "drawn": sum(1 for r in files if r.startswith("textures/") and r.endswith(".png")),
                         "files": len(files), "bytes": os.path.getsize(path)}
         print(pack, report[pack], flush=True)
     counts = {}
@@ -3702,18 +4085,23 @@ def coverage_md(index, report, counts, nb, ni, total):
         "`tools/make_packs.py`; nothing is copied from Mojang or another pack. Anything a pack doesn't",
         "draw stays as the game's own texture.",
         "",
-        "| Pack | Block textures | Item textures | Sun and moon | Zip size |",
-        "|---|---|---|---|---|",
+        "| Pack | All textures drawn | Blocks | Items | Particles | Paintings | Effect icons | Zip size |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for pack, r in report.items():
-        lines.append(f"| {pack} | {r['blocks']} of {nb} | {r['items']} of {ni} | {r['sky']} | {r['bytes'] // 1024} KB |")
+        o = r["other"]
+        lines.append(f"| {pack} | {r['drawn']} of {total} | {r['blocks']} of {nb} | {r['items']} of {ni} | "
+                     f"{o.get('particle', 0)} of {counts.get('particle', 0)} | {o.get('painting', 0)} of {counts.get('painting', 0)} | "
+                     f"{o.get('mob_effect', 0)} of {counts.get('mob_effect', 0)} | {r['bytes'] // 1024} KB |")
     lines += [
         "",
         "Blocks and items are drawn from the name of each texture. For blocks that show only part of",
         "their texture (beds, candles, lanterns, signs, workstations), the packs fill exactly the parts",
-        "the game's models use, read from the model files. Not drawn yet: mobs and other entities,",
-        "menus and inventories (Dark UI only restyles buttons, sliders, text boxes, the hotbar and menu",
-        "backgrounds), particles, paintings, effect icons and fonts. Those keep the game's look.",
+        "the game's models use, read from the model files. Particles, paintings, effect icons, map",
+        "icons, the sky, rain, snow, clouds and the grass and leaf colour maps are drawn too.",
+        "Not drawn yet: mobs and other entities, armour trims, menus and inventories (Dark UI only",
+        "restyles buttons, sliders, text boxes, the hotbar and menu backgrounds) and fonts. Those keep",
+        "the game's look.",
         "",
         "| Folder | Textures in the game |",
         "|---|---|",
