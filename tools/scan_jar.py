@@ -3,7 +3,9 @@
 Only metadata is kept: each texture's path, size, frame count, how much of it
 is see-through, and which parts of it the game's block models use (from the
 model files, not the pictures). No pixels are copied; the packs are drawn from
-scratch.
+scratch. For mob and other entity textures, whose layout lives in the game's
+code, the scan keeps the rectangles of the texture that are not empty, so the
+drawings can fill the same places.
 Usage: python3 -I tools/scan_jar.py <version> <out.json>
 """
 import hashlib, io, json, sys, urllib.request, zipfile
@@ -22,6 +24,37 @@ client = version["downloads"]["client"]
 jar = get(client["url"])
 if hashlib.sha1(jar).hexdigest() != client["sha1"]:
     sys.exit("client jar checksum mismatch")
+
+def shape(im):
+    """Rectangles (x0, y0, x1, y1) covering the non-empty pixels, and the share
+    of those that are partly see-through."""
+    a = im.convert("RGBA").getchannel("A")
+    w, h = im.size
+    px = a.load()
+    rects, open_ = [], {}
+    soft = solid = 0
+    for y in range(h + 1):
+        runs = []
+        if y < h:
+            x = 0
+            while x < w:
+                if px[x, y] > 0:
+                    x0 = x
+                    while x < w and px[x, y] > 0:
+                        if px[x, y] < 250:
+                            soft += 1
+                        solid += 1
+                        x += 1
+                    runs.append((x0, x))
+                else:
+                    x += 1
+        nxt = {}
+        for r in runs:
+            nxt[r] = open_.pop(r, y)
+        for (x0, x1), y0 in open_.items():
+            rects.append([x0, y0, x1, y])
+        open_ = nxt
+    return rects, round(soft / solid, 3) if solid else 0.0
 
 index = {}
 with zipfile.ZipFile(io.BytesIO(jar)) as z:
@@ -45,6 +78,8 @@ with zipfile.ZipFile(io.BytesIO(jar)) as z:
             hist = a.histogram()
             clear = hist[0] / float(w * h)
         index[rel] = {"w": w, "h": h, "frames": frames, "clear": round(clear, 3)}
+        if rel.startswith("entity/") and w <= 512 and h <= 512:
+            index[rel]["rects"], index[rel]["soft"] = shape(im)
 
 # Which rectangles of each texture the block and item models use (0-16 units),
 # so a drawing can fill exactly the parts that show in game.
