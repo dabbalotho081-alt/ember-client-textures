@@ -1,0 +1,36 @@
+name: Build the Ember texture packs
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: packs
+  cancel-in-progress: true
+jobs:
+  packs:
+    runs-on: ubuntu-latest
+    env:
+      MC_VERSION: "26.4"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python tools
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" install --quiet pillow numpy
+      - name: Read the list of textures in the game (names and sizes only)
+        run: '"$RUNNER_TEMP/v/bin/python" -I tools/scan_jar.py "$MC_VERSION" "$RUNNER_TEMP/index.json"'
+      - name: Draw the five packs
+        run: '"$RUNNER_TEMP/v/bin/python" -I tools/make_packs.py "$RUNNER_TEMP/index.json" out'
+      - name: Publish them in the "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat out/COVERAGE.md
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --title "Ember texture packs for $MC_VERSION" --notes-file out/COVERAGE.md
+          else
+            gh release create latest --title "Ember texture packs for $MC_VERSION" --notes-file out/COVERAGE.md
+          fi
+          gh release upload latest out/*.zip out/COVERAGE.md --clobber
